@@ -1,6 +1,6 @@
 # CleanerDuplicateAnalyzer
 
-CleanerDuplicateAnalyzer is a macOS 13+ SwiftUI storage cleaner built as a SwiftPM executable. It scans for duplicate files, large files/folders, curated system junk, and common project build/cache artifacts, then moves selected items to Trash (not permanent delete). It also records cleanup operations and supports undo by restoring trashed items to their original paths.
+CleanerDuplicateAnalyzer is a macOS 13+ SwiftUI storage cleaner built as a SwiftPM executable. It scans for duplicate files, large files/folders, curated system junk, and common project build/cache artifacts, then moves selected items to Trash (not permanent delete). It also records cleanup operations and supports undo by restoring trashed items to their original paths. The main window uses a native macOS sidebar + toolbar layout for navigating result categories and running scan actions.
 
 ## Requirements
 

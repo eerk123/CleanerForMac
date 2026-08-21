@@ -31,6 +31,25 @@ final class ScanViewModel: ObservableObject {
         case history = "History"
 
         var id: String { rawValue }
+
+        var systemImage: String {
+            switch self {
+            case .duplicates:
+                return "doc.on.doc"
+            case .largeFiles:
+                return "doc"
+            case .largeFolders:
+                return "folder"
+            case .systemJunk:
+                return "internaldrive"
+            case .projectPurge:
+                return "hammer"
+            case .protected:
+                return "lock.shield"
+            case .history:
+                return "clock"
+            }
+        }
     }
 
     @Published var selectedFolder: URL

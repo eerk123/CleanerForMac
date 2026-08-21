@@ -5,174 +5,265 @@ struct ContentView: View {
     private let byteFormatter = ByteCountFormatter()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            stats
-            status
-            cleanupBar
-            resultTabs
+        NavigationSplitView {
+            List(selection: $viewModel.selectedTab) {
+                ForEach(ScanViewModel.ResultTab.allCases) { tab in
+                    Label(tab.rawValue, systemImage: tab.systemImage)
+                        .tag(tab)
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
+        } detail: {
+            detailColumn
         }
-        .padding(16)
-        .frame(minWidth: 1060, minHeight: 680)
+        .frame(minWidth: 1100, minHeight: 700)
+        .toolbar { detailToolbar }
         .sheet(item: $viewModel.pendingTrashPreview) { preview in
             trashPreviewSheet(preview)
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Cleaner Duplicate Analyzer")
-                .font(.title2.weight(.semibold))
-            Text(viewModel.selectedFolder.path)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
+    @ViewBuilder
+    private var detailColumn: some View {
+        if #available(macOS 14.0, *) {
+            detailBody
+                .navigationTitle(viewModel.selectedTab.rawValue)
+                .navigationSubtitle(viewModel.selectedFolder.path)
+        } else {
+            detailBody
+                .navigationTitle(viewModel.selectedTab.rawValue)
+        }
+    }
 
+    private var detailBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            statsStrip
+            tabActionBar
+            resultContent
+            statusFooter
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var statsStrip: some View {
+        HStack(spacing: 12) {
+            statText(title: "Scanned", value: "\(viewModel.scannedFileCount)")
+            statText(title: "Dup Groups", value: "\(viewModel.duplicateGroups.count)")
+            statText(title: "Dup Files", value: "\(viewModel.totalDuplicateFiles)")
+            statText(title: "Reclaimable", value: formatBytes(viewModel.totalDuplicateReclaimableBytes))
+            statText(title: "Total", value: formatBytes(viewModel.totalScannedBytes))
+            Spacer(minLength: 0)
+        }
+        .font(.caption)
+    }
+
+    @ViewBuilder
+    private var tabActionBar: some View {
+        switch viewModel.selectedTab {
+        case .duplicates:
             HStack(spacing: 10) {
-                Button("Choose Folder") {
-                    viewModel.chooseFolder()
-                }
+                TextField("Search duplicates", text: $viewModel.duplicateSearchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 280, maxWidth: 420)
 
-                Button("Quick Scan Home") {
-                    viewModel.quickScanHome()
-                }
+                Text("Showing \(viewModel.filteredDuplicateGroups.count) of \(viewModel.filteredDuplicateGroupCount) groups")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
-                Button("Start Scan") {
-                    viewModel.startScan()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isScanning)
+                Spacer()
 
-                Button("Scan System Junk") {
-                    viewModel.scanSystemJunk()
+                Button {
+                    viewModel.selectRecommendedDuplicates()
+                } label: {
+                    Label("Auto-select recommended", systemImage: "wand.and.stars")
                 }
-                .disabled(viewModel.isScanningJunk)
-
-                Button("Scan Project Purge") {
-                    viewModel.scanProjectArtifacts()
-                }
-                .disabled(viewModel.isScanningPurge)
-
-                Button("Cancel") {
-                    viewModel.cancelScan()
-                }
-                .disabled(!viewModel.isScanning && !viewModel.isScanningJunk && !viewModel.isScanningPurge)
+                .disabled(viewModel.duplicateGroups.isEmpty)
+                .help("Select recommended duplicate files")
             }
+
+        case .systemJunk:
+            HStack {
+                Button {
+                    viewModel.selectRecommendedJunk()
+                } label: {
+                    Label("Select all junk", systemImage: "checkmark.circle")
+                }
+                .disabled(viewModel.systemJunkItems.isEmpty)
+                .help("Select all junk items")
+                Spacer()
+            }
+
+        case .projectPurge:
+            HStack {
+                Button {
+                    viewModel.selectAllPurgeExceptRecent()
+                } label: {
+                    Label("Select all (except recent)", systemImage: "checkmark.circle")
+                }
+                .disabled(viewModel.projectArtifactItems.isEmpty)
+                .help("Select all project artifacts except recent")
+                Spacer()
+            }
+
+        case .largeFiles, .largeFolders, .protected, .history:
+            EmptyView()
         }
     }
 
-    private var stats: some View {
-        HStack(spacing: 10) {
-            statCard(title: "Scanned Files", value: "\(viewModel.scannedFileCount)")
-            statCard(title: "Duplicate Groups", value: "\(viewModel.duplicateGroups.count)")
-            statCard(title: "Duplicate Files", value: "\(viewModel.totalDuplicateFiles)")
-            statCard(title: "Reclaimable", value: formatBytes(viewModel.totalDuplicateReclaimableBytes))
-            statCard(title: "Total Scanned", value: formatBytes(viewModel.totalScannedBytes))
+    @ViewBuilder
+    private var resultContent: some View {
+        switch viewModel.selectedTab {
+        case .duplicates:
+            duplicateTab
+        case .largeFiles:
+            largeFilesTab
+        case .largeFolders:
+            largeFoldersTab
+        case .systemJunk:
+            systemJunkTab
+        case .projectPurge:
+            projectPurgeTab
+        case .protected:
+            protectedTab
+        case .history:
+            historyTab
         }
     }
 
-    private var status: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private var statusFooter: some View {
+        VStack(alignment: .leading, spacing: 4) {
             if viewModel.isScanning || viewModel.isScanningJunk || viewModel.isScanningPurge {
                 ProgressView()
                     .controlSize(.small)
             }
 
-            Text(viewModel.statusText)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-
-            if viewModel.skippedFileCount > 0 {
-                Text("Skipped \(viewModel.skippedFileCount) unreadable file(s).")
+            HStack(spacing: 10) {
+                Text(viewModel.statusText)
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("Selected reclaimable: \(formatBytes(viewModel.selectedReclaimableBytes))")
+                    .font(.caption.weight(.semibold))
             }
 
-            if let action = viewModel.lastActionText {
-                Text(action)
-                    .font(.caption)
-                    .foregroundStyle(.green)
-            }
+            HStack(spacing: 10) {
+                if viewModel.skippedFileCount > 0 {
+                    Text("Skipped \(viewModel.skippedFileCount) unreadable file(s).")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
 
-            if let error = viewModel.lastError {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                if let action = viewModel.lastActionText {
+                    Text(action)
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                }
+
+                if let error = viewModel.lastError {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(1)
+                }
             }
         }
+        .padding(.top, 2)
     }
 
-    private var cleanupBar: some View {
-        HStack(spacing: 10) {
-            Button("Auto-select recommended duplicates") {
-                viewModel.selectRecommendedDuplicates()
+    @ToolbarContentBuilder
+    private var detailToolbar: some ToolbarContent {
+        if shouldShowPathInToolbar {
+            ToolbarItem(placement: .navigation) {
+                Text(viewModel.selectedFolder.path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(viewModel.selectedFolder.path)
             }
-            .disabled(viewModel.duplicateGroups.isEmpty)
+        }
 
-            Button("Select all junk") {
-                viewModel.selectRecommendedJunk()
+        ToolbarItemGroup(placement: .automatic) {
+            Button {
+                viewModel.chooseFolder()
+            } label: {
+                Label("Choose Folder", systemImage: "folder")
             }
-            .disabled(viewModel.systemJunkItems.isEmpty)
+            .labelStyle(.iconOnly)
+            .help("Choose Folder")
 
-            Button("Select all (except recent)") {
-                viewModel.selectAllPurgeExceptRecent()
+            Button {
+                viewModel.startScan()
+            } label: {
+                Label("Start Scan", systemImage: "play.fill")
             }
-            .disabled(viewModel.projectArtifactItems.isEmpty)
+            .labelStyle(.iconOnly)
+            .help("Start Scan")
+            .buttonStyle(.borderedProminent)
+            .disabled(viewModel.isScanning)
 
-            Button("Protect selected") {
+            Button {
+                viewModel.scanSystemJunk()
+            } label: {
+                Label("Scan System Junk", systemImage: "internaldrive")
+            }
+            .labelStyle(.iconOnly)
+            .help("Scan System Junk")
+            .disabled(viewModel.isScanningJunk)
+
+            Button {
+                viewModel.scanProjectArtifacts()
+            } label: {
+                Label("Scan Project Purge", systemImage: "hammer")
+            }
+            .labelStyle(.iconOnly)
+            .help("Scan Project Purge")
+            .disabled(viewModel.isScanningPurge)
+
+            Button {
+                viewModel.cancelScan()
+            } label: {
+                Label("Cancel", systemImage: "xmark.circle")
+            }
+            .labelStyle(.iconOnly)
+            .help("Cancel Scan")
+            .disabled(!viewModel.isScanning && !viewModel.isScanningJunk && !viewModel.isScanningPurge)
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
                 viewModel.protectSelectedPaths()
+            } label: {
+                Label("Protect selected", systemImage: "lock.shield")
             }
+            .labelStyle(.iconOnly)
+            .help("Protect selected paths")
             .disabled(!viewModel.hasSelectionToTrash)
 
-            Spacer()
-
-            Text("Selected reclaimable: \(formatBytes(viewModel.selectedReclaimableBytes))")
-                .font(.subheadline.weight(.semibold))
-
-            Button("Move Selected to Trash") {
+            Button {
                 viewModel.prepareTrashPreview()
+            } label: {
+                Label("Move to Trash", systemImage: "trash")
             }
+            .labelStyle(.iconOnly)
+            .help("Move selected items to Trash")
             .buttonStyle(.borderedProminent)
             .disabled(!viewModel.hasSelectionToTrash)
         }
     }
 
-    private var resultTabs: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Picker("Results", selection: $viewModel.selectedTab) {
-                ForEach(ScanViewModel.ResultTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            switch viewModel.selectedTab {
-            case .duplicates:
-                duplicateTab
-            case .largeFiles:
-                largeFilesTab
-            case .largeFolders:
-                largeFoldersTab
-            case .systemJunk:
-                systemJunkTab
-            case .projectPurge:
-                projectPurgeTab
-            case .protected:
-                protectedTab
-            case .history:
-                historyTab
-            }
+    private var shouldShowPathInToolbar: Bool {
+        if #available(macOS 14.0, *) {
+            return false
         }
+        return true
     }
 
     private var duplicateTab: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Search duplicates", text: $viewModel.duplicateSearchText)
-                .textFieldStyle(.roundedBorder)
-
-            Text("Showing \(viewModel.filteredDuplicateGroups.count) of \(viewModel.filteredDuplicateGroupCount) groups")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
             List {
                 if viewModel.duplicateGroups.isEmpty {
                     Text("No duplicate groups yet.")
@@ -544,17 +635,13 @@ struct ContentView: View {
         .disabled(revealDisabled)
     }
 
-    private func statCard(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func statText(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
             Text(title)
-                .font(.caption)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.title3.weight(.semibold))
+                .font(.caption.weight(.semibold))
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func formatBytes(_ bytes: Int) -> String {
