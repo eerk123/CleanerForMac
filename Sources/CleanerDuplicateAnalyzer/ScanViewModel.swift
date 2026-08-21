@@ -4,12 +4,30 @@ import SwiftUI
 
 @MainActor
 final class ScanViewModel: ObservableObject {
+    static let duplicateVisiblePageSize = 200
+
+    struct TrashPreview: Identifiable {
+        struct Item: Identifiable {
+            let path: String
+            let size: Int
+
+            var id: String { path }
+        }
+
+        let items: [Item]
+
+        var id: String { items.first?.path ?? "empty-trash-preview" }
+        var totalBytes: Int { items.reduce(0) { $0 + $1.size } }
+        var count: Int { items.count }
+    }
+
     enum ResultTab: String, CaseIterable, Identifiable {
         case duplicates = "Duplicates"
         case largeFiles = "Large Files"
         case largeFolders = "Large Folders"
         case systemJunk = "System Junk"
         case projectPurge = "Project Purge"
+        case protected = "Protected"
         case history = "History"
 
         var id: String { rawValue }
@@ -26,6 +44,13 @@ final class ScanViewModel: ObservableObject {
         }
     }
     @Published var selectedTab: ResultTab = .duplicates
+    @Published var duplicateSearchText = "" {
+        didSet {
+            resetDuplicateVisibleLimit()
+            rebuildFilteredDuplicateGroupsCache()
+        }
+    }
+    @Published var duplicateVisibleLimit = ScanViewModel.duplicateVisiblePageSize
     @Published var selectedDuplicateFileIDs: Set<UUID> = []
     @Published var selectedLargeFilePaths: Set<String> = []
     @Published var systemJunkItems: [JunkItem] = [] {
@@ -43,12 +68,16 @@ final class ScanViewModel: ObservableObject {
     @Published var selectedPurgeItemIDs: Set<String> = []
     @Published var isScanningPurge = false
     @Published var operationHistory: [OperationEntry] = []
+    @Published var whitelistPaths: [URL] = []
+    @Published var pendingTrashPreview: TrashPreview?
 
     private let analyzer: StorageAnalyzing
     private let junkScanner: JunkScanning
     private let purgeScanner: PurgeScanning
     private let trashService: Trashing
+    private let filePreviewService: FilePreviewing
     private let operationLog: OperationLogging
+    private let whitelist: PathWhitelisting
     private var currentTask: Task<Void, Never>?
     private var currentJunkTask: Task<Void, Never>?
     private var currentPurgeTask: Task<Void, Never>?
@@ -58,21 +87,27 @@ final class ScanViewModel: ObservableObject {
     private(set) var purgeItemByID: [String: (path: String, size: Int)] = [:]
     private(set) var cachedTotalDuplicateFiles = 0
     private(set) var cachedTotalDuplicateReclaimableBytes = 0
+    private var cachedFilteredDuplicateGroups: [DuplicateGroup] = []
 
     init(
         analyzer: StorageAnalyzing = StorageAnalyzer(),
         junkScanner: JunkScanning = JunkScanner(),
         purgeScanner: PurgeScanning = ProjectArtifactScanner(),
         trashService: Trashing = TrashService(),
-        operationLog: OperationLogging = OperationLogStore()
+        previewService: FilePreviewing = FilePreviewService(),
+        operationLog: OperationLogging = OperationLogStore(),
+        whitelist: PathWhitelisting = WhitelistStore()
     ) {
         self.analyzer = analyzer
         self.junkScanner = junkScanner
         self.purgeScanner = purgeScanner
         self.trashService = trashService
+        filePreviewService = previewService
         self.operationLog = operationLog
+        self.whitelist = whitelist
         selectedFolder = FileManager.default.homeDirectoryForCurrentUser
         operationHistory = operationLog.load().sorted { $0.date > $1.date }
+        whitelistPaths = whitelist.load().sorted { $0.path < $1.path }
     }
 
     var duplicateGroups: [DuplicateGroup] { summary?.duplicateGroups ?? [] }
@@ -88,6 +123,18 @@ final class ScanViewModel: ObservableObject {
 
     var totalDuplicateReclaimableBytes: Int {
         cachedTotalDuplicateReclaimableBytes
+    }
+
+    var filteredDuplicateGroups: [DuplicateGroup] {
+        Array(cachedFilteredDuplicateGroups.prefix(duplicateVisibleLimit))
+    }
+
+    var filteredDuplicateGroupCount: Int {
+        cachedFilteredDuplicateGroups.count
+    }
+
+    var hasMoreDuplicateGroups: Bool {
+        filteredDuplicateGroupCount > duplicateVisibleLimit
     }
 
     var junkReclaimableBytes: Int {
@@ -295,6 +342,14 @@ final class ScanViewModel: ObservableObject {
         selectedDuplicateFileIDs = newSelection
     }
 
+    func showMoreDuplicateGroups() {
+        guard hasMoreDuplicateGroups else { return }
+        duplicateVisibleLimit = min(
+            duplicateVisibleLimit + ScanViewModel.duplicateVisiblePageSize,
+            filteredDuplicateGroupCount
+        )
+    }
+
     func isRecent(_ date: Date?, now: Date = Date()) -> Bool {
         guard let date else { return false }
         return now.timeIntervalSince(date) < RecentActivity.thresholdInterval
@@ -311,6 +366,7 @@ final class ScanViewModel: ObservableObject {
     func moveSelectedToTrash() {
         let urls = selectedURLsToTrash
         guard !urls.isEmpty else { return }
+        pendingTrashPreview = nil
         let sizeByURL = selectedURLSizeMap()
 
         let result = trashService.moveToTrash(urls: urls)
@@ -350,7 +406,53 @@ final class ScanViewModel: ObservableObject {
         if !movedPaths.isEmpty {
             systemJunkItems.removeAll { movedPaths.contains($0.url.standardizedFileURL.path) }
             projectArtifactItems.removeAll { movedPaths.contains($0.url.standardizedFileURL.path) }
+            pruneSummaryAfterTrash(movedPaths: movedPaths)
         }
+    }
+
+    func prepareTrashPreview() {
+        let sortedItems = selectedURLSizeMap()
+            .map { TrashPreview.Item(path: $0.key, size: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.size == rhs.size {
+                    return lhs.path < rhs.path
+                }
+                return lhs.size > rhs.size
+            }
+        guard !sortedItems.isEmpty else {
+            pendingTrashPreview = nil
+            return
+        }
+        pendingTrashPreview = TrashPreview(items: sortedItems)
+    }
+
+    func clearTrashPreview() {
+        pendingTrashPreview = nil
+    }
+
+    func protectSelectedPaths() {
+        let urls = selectedURLsToTrash
+        guard !urls.isEmpty else { return }
+
+        whitelist.add(urls)
+        whitelistPaths = whitelist.load().sorted { $0.path < $1.path }
+        lastActionText = "Protected \(urls.count) selected path(s)."
+        lastError = nil
+    }
+
+    func unprotectPath(_ url: URL) {
+        whitelist.remove(url)
+        whitelistPaths = whitelist.load().sorted { $0.path < $1.path }
+        lastActionText = "Removed protected path: \(url.path)"
+        lastError = nil
+    }
+
+    func revealInFinder(_ url: URL) {
+        filePreviewService.revealInFinder(url: url.standardizedFileURL)
+    }
+
+    func quickLook(_ url: URL) {
+        filePreviewService.quickLook(url: url.standardizedFileURL)
     }
 
     func undoOperation(_ entry: OperationEntry) {
@@ -394,6 +496,8 @@ final class ScanViewModel: ObservableObject {
             largeFileByID = [:]
             cachedTotalDuplicateFiles = 0
             cachedTotalDuplicateReclaimableBytes = 0
+            cachedFilteredDuplicateGroups = []
+            resetDuplicateVisibleLimit()
             return
         }
 
@@ -413,6 +517,8 @@ final class ScanViewModel: ObservableObject {
         )
         cachedTotalDuplicateFiles = summary.duplicateGroups.reduce(0) { $0 + $1.duplicateCount }
         cachedTotalDuplicateReclaimableBytes = summary.duplicateGroups.reduce(0) { $0 + $1.reclaimableBytes }
+        resetDuplicateVisibleLimit()
+        rebuildFilteredDuplicateGroupsCache()
     }
 
     private func rebuildJunkLookup() {
@@ -430,6 +536,38 @@ final class ScanViewModel: ObservableObject {
                 let standardizedPath = item.url.standardizedFileURL.path
                 return (item.id, (standardizedPath, item.sizeBytes))
             }
+        )
+    }
+
+    private func pruneSummaryAfterTrash(movedPaths: Set<String>) {
+        guard let summary else { return }
+
+        let updatedDuplicateGroups = summary.duplicateGroups
+            .compactMap { group -> DuplicateGroup? in
+                let remainingFiles = group.files.filter { file in
+                    !movedPaths.contains(file.url.standardizedFileURL.path)
+                }
+                guard remainingFiles.count > 1 else { return nil }
+                return DuplicateGroup(hash: group.hash, files: remainingFiles)
+            }
+            .sorted { lhs, rhs in
+                if lhs.reclaimableBytes == rhs.reclaimableBytes {
+                    return lhs.hash < rhs.hash
+                }
+                return lhs.reclaimableBytes > rhs.reclaimableBytes
+            }
+
+        let updatedLargeFiles = summary.largeFiles.filter { file in
+            !movedPaths.contains(file.url.standardizedFileURL.path)
+        }
+
+        self.summary = ScanSummary(
+            scannedFileCount: summary.scannedFileCount,
+            totalBytes: summary.totalBytes,
+            duplicateGroups: updatedDuplicateGroups,
+            largeFiles: updatedLargeFiles,
+            largeFolders: summary.largeFolders,
+            skippedFileCount: summary.skippedFileCount
         )
     }
 
@@ -456,10 +594,36 @@ final class ScanViewModel: ObservableObject {
     }
 
     private func resetResults() {
+        duplicateSearchText = ""
+        resetDuplicateVisibleLimit()
         summary = nil
         selectedDuplicateFileIDs.removeAll()
         selectedLargeFilePaths.removeAll()
         selectedJunkItemIDs.removeAll()
         selectedPurgeItemIDs.removeAll()
+    }
+
+    private func resetDuplicateVisibleLimit() {
+        duplicateVisibleLimit = ScanViewModel.duplicateVisiblePageSize
+    }
+
+    private func rebuildFilteredDuplicateGroupsCache() {
+        guard let summary else {
+            cachedFilteredDuplicateGroups = []
+            return
+        }
+
+        let trimmedQuery = duplicateSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else {
+            cachedFilteredDuplicateGroups = summary.duplicateGroups
+            return
+        }
+
+        cachedFilteredDuplicateGroups = summary.duplicateGroups.filter { group in
+            group.files.contains { file in
+                file.url.lastPathComponent.range(of: trimmedQuery, options: .caseInsensitive) != nil
+                    || file.url.path.range(of: trimmedQuery, options: .caseInsensitive) != nil
+            }
+        }
     }
 }

@@ -22,11 +22,14 @@ enum ScanError: LocalizedError {
 
 enum TrashError: LocalizedError {
     case protectedPath(URL)
+    case whitelistedPath(URL)
 
     var errorDescription: String? {
         switch self {
         case let .protectedPath(url):
             return "Protected path cannot be moved to Trash: \(url.path)"
+        case let .whitelistedPath(url):
+            return "Whitelisted path cannot be moved to Trash: \(url.path)"
         }
     }
 }

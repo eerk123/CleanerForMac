@@ -18,6 +18,7 @@ struct TrashedItem: Hashable {
 
 final class TrashService: Trashing {
     private let fileManager = FileManager.default
+    private let whitelist: PathWhitelisting
     private lazy var prefixProtectedPaths: [URL] = {
         let systemPaths = [
             "/System",
@@ -47,6 +48,10 @@ final class TrashService: Trashing {
         let homeDirectory = fileManager.homeDirectoryForCurrentUser.standardizedFileURL
         return JunkRules.allowlistRoots(homeDirectory: homeDirectory)
     }()
+
+    init(whitelist: PathWhitelisting = WhitelistStore()) {
+        self.whitelist = whitelist
+    }
 
     func moveToTrash(urls: [URL]) -> TrashResult {
         var movedCount = 0
@@ -121,6 +126,10 @@ final class TrashService: Trashing {
     private func validateCanTrash(url: URL) throws {
         let standardizedURL = url.standardizedFileURL
         let resolvedURL = standardizedURL.resolvingSymlinksInPath().standardizedFileURL
+
+        if whitelist.contains(standardizedURL) || whitelist.contains(resolvedURL) {
+            throw TrashError.whitelistedPath(url)
+        }
 
         if isProtected(url: standardizedURL) || isProtected(url: resolvedURL) {
             throw TrashError.protectedPath(url)

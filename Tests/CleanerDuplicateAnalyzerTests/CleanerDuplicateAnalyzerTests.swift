@@ -339,6 +339,47 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         XCTAssertEqual(updated.first(where: { $0.id == entryTwo.id })?.isUndone, false)
     }
 
+    func testWhitelistStoreRoundTripContainsDescendantAndRemove() throws {
+        let tempDirectory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+        let fileURL = tempDirectory.appendingPathComponent("whitelist.json")
+        let store = WhitelistStore(fileURL: fileURL)
+
+        let base = tempDirectory.appendingPathComponent("project", isDirectory: true)
+        let nested = base.appendingPathComponent("node_modules/pkg/index.js")
+        let other = tempDirectory.appendingPathComponent("other", isDirectory: true)
+
+        store.add([base, other])
+        let loaded = store.load().map(\.standardizedFileURL.path)
+
+        XCTAssertEqual(Set(loaded), Set([base.standardizedFileURL.path, other.standardizedFileURL.path]))
+        XCTAssertTrue(store.contains(nested))
+        XCTAssertTrue(store.contains(base))
+        XCTAssertFalse(store.contains(tempDirectory.appendingPathComponent("outside.txt")))
+
+        store.remove(base)
+        let loadedAfterRemove = store.load().map(\.standardizedFileURL.path)
+        XCTAssertEqual(Set(loadedAfterRemove), Set([other.standardizedFileURL.path]))
+        XCTAssertFalse(store.contains(nested))
+    }
+
+    func testTrashServiceRejectsWhitelistedPathWithoutDeletingFile() throws {
+        let tempDirectory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+        let fileURL = tempDirectory.appendingPathComponent("keep.txt")
+        try Data("keep-me".utf8).write(to: fileURL)
+
+        let whitelist = MockWhitelistStore(whitelistedPaths: [fileURL.standardizedFileURL.path])
+        let service = TrashService(whitelist: whitelist)
+
+        let result = service.moveToTrash(urls: [fileURL])
+
+        XCTAssertEqual(result.movedCount, 0)
+        XCTAssertEqual(result.failures.count, 1)
+        XCTAssertTrue(result.failures.first?.message.contains("Whitelisted path cannot be moved to Trash") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
     @MainActor
     func testSelectedReclaimableBytesCountsOverlappingURLOnce() {
         let overlapURL = URL(fileURLWithPath: "/tmp/overlap.bin")
@@ -391,6 +432,36 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
     }
 
     @MainActor
+    func testRevealInFinderUsesStandardizedURL() {
+        let previewService = MockFilePreviewService()
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService(),
+            previewService: previewService
+        )
+        let rawURL = URL(fileURLWithPath: "/tmp/../tmp/reveal-target.txt")
+
+        viewModel.revealInFinder(rawURL)
+
+        XCTAssertEqual(previewService.revealedURLs, [rawURL.standardizedFileURL])
+    }
+
+    @MainActor
+    func testQuickLookUsesStandardizedURL() {
+        let previewService = MockFilePreviewService()
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService(),
+            previewService: previewService
+        )
+        let rawURL = URL(fileURLWithPath: "/tmp/../tmp/preview-target.txt")
+
+        viewModel.quickLook(rawURL)
+
+        XCTAssertEqual(previewService.quickLookedURLs, [rawURL.standardizedFileURL])
+    }
+
+    @MainActor
     func testCachedDuplicateTotalsUpdateWhenSummaryChanges() {
         let fileA = DuplicateFile(url: URL(fileURLWithPath: "/tmp/a.bin"), size: 10, modifiedAt: nil)
         let fileB = DuplicateFile(url: URL(fileURLWithPath: "/tmp/b.bin"), size: 10, modifiedAt: nil)
@@ -421,6 +492,197 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         )
         XCTAssertEqual(viewModel.totalDuplicateFiles, 1)
         XCTAssertEqual(viewModel.totalDuplicateReclaimableBytes, 10)
+    }
+
+    @MainActor
+    func testDuplicateFilteringEmptySearchUsesAllGroupsWithVisiblePageLimit() {
+        let groups = (0 ..< 250).map { index in
+            makeDuplicateGroup(
+                hash: "group-\(index)",
+                primaryPath: "/tmp/group-\(index)-kept.bin",
+                duplicatePath: "/tmp/group-\(index)-copy.bin"
+            )
+        }
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: groups.count * 2,
+            totalBytes: groups.count * 2,
+            duplicateGroups: groups,
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        XCTAssertEqual(viewModel.duplicateSearchText, "")
+        XCTAssertEqual(viewModel.filteredDuplicateGroupCount, 250)
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.count, 200)
+        XCTAssertTrue(viewModel.hasMoreDuplicateGroups)
+    }
+
+    @MainActor
+    func testDuplicateFilteringMatchesByFilename() {
+        let matching = makeDuplicateGroup(
+            hash: "match",
+            primaryPath: "/tmp/keep/report-final.pdf",
+            duplicatePath: "/tmp/copies/report-final-copy.pdf"
+        )
+        let other = makeDuplicateGroup(
+            hash: "other",
+            primaryPath: "/tmp/keep/invoice.txt",
+            duplicatePath: "/tmp/copies/invoice-copy.txt"
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 4,
+            totalBytes: 4,
+            duplicateGroups: [matching, other],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        viewModel.duplicateSearchText = "report-final"
+
+        XCTAssertEqual(viewModel.filteredDuplicateGroupCount, 1)
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.first?.hash, "match")
+    }
+
+    @MainActor
+    func testDuplicateFilteringMatchesByPathFragment() {
+        let matching = makeDuplicateGroup(
+            hash: "path-match",
+            primaryPath: "/Users/test/Workspace/Alpha/project/output.bin",
+            duplicatePath: "/Users/test/Workspace/Beta/copies/output.bin"
+        )
+        let other = makeDuplicateGroup(
+            hash: "path-other",
+            primaryPath: "/Users/test/Downloads/file.bin",
+            duplicatePath: "/Users/test/Documents/file-copy.bin"
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 4,
+            totalBytes: 4,
+            duplicateGroups: [matching, other],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        viewModel.duplicateSearchText = "workspace/alpha"
+
+        XCTAssertEqual(viewModel.filteredDuplicateGroupCount, 1)
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.first?.hash, "path-match")
+    }
+
+    @MainActor
+    func testDuplicateFilteringIsCaseInsensitive() {
+        let matching = makeDuplicateGroup(
+            hash: "case-match",
+            primaryPath: "/tmp/Photos/SUMMER.JPG",
+            duplicatePath: "/tmp/backup/SUMMER-copy.JPG"
+        )
+        let other = makeDuplicateGroup(
+            hash: "case-other",
+            primaryPath: "/tmp/photos/winter.jpg",
+            duplicatePath: "/tmp/backup/winter-copy.jpg"
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 4,
+            totalBytes: 4,
+            duplicateGroups: [matching, other],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        viewModel.duplicateSearchText = "summer.jpg"
+
+        XCTAssertEqual(viewModel.filteredDuplicateGroupCount, 1)
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.first?.hash, "case-match")
+    }
+
+    @MainActor
+    func testShowMoreDuplicateGroupsIncreasesVisibleCount() {
+        let groups = (0 ..< 450).map { index in
+            makeDuplicateGroup(
+                hash: "show-more-\(index)",
+                primaryPath: "/tmp/show-more-\(index)-a.bin",
+                duplicatePath: "/tmp/show-more-\(index)-b.bin"
+            )
+        }
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: groups.count * 2,
+            totalBytes: groups.count * 2,
+            duplicateGroups: groups,
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.count, 200)
+        viewModel.showMoreDuplicateGroups()
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.count, 400)
+        viewModel.showMoreDuplicateGroups()
+        XCTAssertEqual(viewModel.filteredDuplicateGroups.count, 450)
+        XCTAssertFalse(viewModel.hasMoreDuplicateGroups)
+    }
+
+    @MainActor
+    func testSelectRecommendedDuplicatesUsesAllGroupsNotOnlyVisibleSubset() {
+        let alpha = makeDuplicateGroup(
+            hash: "alpha-group",
+            primaryPath: "/tmp/alpha-kept.bin",
+            duplicatePath: "/tmp/alpha-copy.bin"
+        )
+        let beta = makeDuplicateGroup(
+            hash: "beta-group",
+            primaryPath: "/tmp/beta-kept.bin",
+            duplicatePath: "/tmp/beta-copy.bin"
+        )
+        let hiddenMatch = makeDuplicateGroup(
+            hash: "hidden-group",
+            primaryPath: "/tmp/hidden-kept.bin",
+            duplicatePath: "/tmp/hidden-copy.bin"
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 6,
+            totalBytes: 6,
+            duplicateGroups: [alpha, beta, hiddenMatch],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        viewModel.duplicateSearchText = "alpha"
+        XCTAssertEqual(viewModel.filteredDuplicateGroupCount, 1)
+
+        viewModel.selectRecommendedDuplicates()
+
+        XCTAssertTrue(viewModel.selectedDuplicateFileIDs.contains(alpha.files[1].id))
+        XCTAssertTrue(viewModel.selectedDuplicateFileIDs.contains(beta.files[1].id))
+        XCTAssertTrue(viewModel.selectedDuplicateFileIDs.contains(hiddenMatch.files[1].id))
     }
 
     @MainActor
@@ -563,11 +825,55 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         XCTAssertEqual(viewModel.operationHistory.first?.isUndone, true)
     }
 
+    @MainActor
+    func testMoveSelectedToTrashPrunesSummaryDuplicateGroupsAndLargeFiles() {
+        let selectedURL = URL(fileURLWithPath: "/tmp/selected.bin")
+        let siblingURL = URL(fileURLWithPath: "/tmp/sibling.bin")
+        let otherLargeURL = URL(fileURLWithPath: "/tmp/other-large.bin")
+        let selectedDuplicate = DuplicateFile(url: selectedURL, size: 300, modifiedAt: nil)
+        let siblingDuplicate = DuplicateFile(url: siblingURL, size: 300, modifiedAt: nil)
+        let duplicateGroup = DuplicateGroup(hash: "dup", files: [selectedDuplicate, siblingDuplicate])
+        let selectedLarge = LargeFileItem(url: selectedURL, size: 300, modifiedAt: nil, category: .other)
+        let otherLarge = LargeFileItem(url: otherLargeURL, size: 120, modifiedAt: nil, category: .other)
+
+        let trashService = MockTrashService(
+            moveResult: TrashResult(
+                movedCount: 1,
+                movedItems: [TrashedItem(originalURL: selectedURL, trashedURL: URL(fileURLWithPath: "/tmp/.Trash/selected.bin"))],
+                failures: []
+            )
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: trashService
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 3,
+            totalBytes: 720,
+            duplicateGroups: [duplicateGroup],
+            largeFiles: [selectedLarge, otherLarge],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+        viewModel.selectedDuplicateFileIDs = [selectedDuplicate.id]
+
+        viewModel.moveSelectedToTrash()
+
+        XCTAssertEqual(viewModel.summary?.duplicateGroups.count, 0)
+        XCTAssertEqual(viewModel.summary?.largeFiles.map(\.url.standardizedFileURL.path), [otherLargeURL.standardizedFileURL.path])
+    }
+
     private func makeTempDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("CleanerDuplicateAnalyzerTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    private func makeDuplicateGroup(hash: String, primaryPath: String, duplicatePath: String) -> DuplicateGroup {
+        let primary = DuplicateFile(url: URL(fileURLWithPath: primaryPath), size: 1, modifiedAt: nil)
+        let duplicate = DuplicateFile(url: URL(fileURLWithPath: duplicatePath), size: 1, modifiedAt: nil)
+        return DuplicateGroup(hash: hash, files: [primary, duplicate])
     }
 }
 
@@ -604,6 +910,50 @@ private final class MockTrashService: Trashing {
     func restore(items: [TrashedItem]) -> (restoredCount: Int, failures: [TrashFailure]) {
         restoreCalls.append(items)
         return restoreResult
+    }
+}
+
+private final class MockFilePreviewService: FilePreviewing {
+    private(set) var revealedURLs: [URL] = []
+    private(set) var quickLookedURLs: [URL] = []
+
+    func revealInFinder(url: URL) {
+        revealedURLs.append(url)
+    }
+
+    func quickLook(url: URL) {
+        quickLookedURLs.append(url)
+    }
+}
+
+private final class MockWhitelistStore: PathWhitelisting {
+    private var paths: Set<String>
+
+    init(whitelistedPaths: [String] = []) {
+        self.paths = Set(whitelistedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+    }
+
+    func load() -> [URL] {
+        paths.map { URL(fileURLWithPath: $0) }.sorted { $0.path < $1.path }
+    }
+
+    func add(_ urls: [URL]) {
+        for url in urls {
+            paths.insert(url.standardizedFileURL.path)
+        }
+    }
+
+    func remove(_ url: URL) {
+        paths.remove(url.standardizedFileURL.path)
+    }
+
+    func contains(_ url: URL) -> Bool {
+        let targetComponents = url.standardizedFileURL.pathComponents
+        return paths.contains { whitelistedPath in
+            let prefix = URL(fileURLWithPath: whitelistedPath).standardizedFileURL.pathComponents
+            guard prefix.count <= targetComponents.count else { return false }
+            return zip(targetComponents, prefix).allSatisfy(==)
+        }
     }
 }
 

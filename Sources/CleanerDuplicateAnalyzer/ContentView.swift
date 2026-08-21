@@ -14,6 +14,9 @@ struct ContentView: View {
         }
         .padding(16)
         .frame(minWidth: 1060, minHeight: 680)
+        .sheet(item: $viewModel.pendingTrashPreview) { preview in
+            trashPreviewSheet(preview)
+        }
     }
 
     private var header: some View {
@@ -115,13 +118,18 @@ struct ContentView: View {
             }
             .disabled(viewModel.projectArtifactItems.isEmpty)
 
+            Button("Protect selected") {
+                viewModel.protectSelectedPaths()
+            }
+            .disabled(!viewModel.hasSelectionToTrash)
+
             Spacer()
 
             Text("Selected reclaimable: \(formatBytes(viewModel.selectedReclaimableBytes))")
                 .font(.subheadline.weight(.semibold))
 
             Button("Move Selected to Trash") {
-                viewModel.moveSelectedToTrash()
+                viewModel.prepareTrashPreview()
             }
             .buttonStyle(.borderedProminent)
             .disabled(!viewModel.hasSelectionToTrash)
@@ -148,6 +156,8 @@ struct ContentView: View {
                 systemJunkTab
             case .projectPurge:
                 projectPurgeTab
+            case .protected:
+                protectedTab
             case .history:
                 historyTab
             }
@@ -155,37 +165,61 @@ struct ContentView: View {
     }
 
     private var duplicateTab: some View {
-        List {
-            if viewModel.duplicateGroups.isEmpty {
-                Text("No duplicate groups yet.")
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(viewModel.duplicateGroups) { group in
-                    Section {
-                        ForEach(group.files) { file in
-                            DuplicateFileRow(
-                                file: file,
-                                isSelected: viewModel.selectedDuplicateFileIDs.contains(file.id),
-                                isRecent: viewModel.isRecent(file.modifiedAt),
-                                formattedSize: formatBytes(file.size),
-                                onToggle: {
-                                    viewModel.toggleDuplicateSelection(file)
-                                }
-                            )
-                            .padding(.vertical, 2)
-                        }
-                    } header: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(group.files.count) files, each \(formatBytes(group.fileSize))")
-                            Text("Can reclaim \(formatBytes(group.reclaimableBytes))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Search duplicates", text: $viewModel.duplicateSearchText)
+                .textFieldStyle(.roundedBorder)
+
+            Text("Showing \(viewModel.filteredDuplicateGroups.count) of \(viewModel.filteredDuplicateGroupCount) groups")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            List {
+                if viewModel.duplicateGroups.isEmpty {
+                    Text("No duplicate groups yet.")
+                        .foregroundStyle(.secondary)
+                } else if viewModel.filteredDuplicateGroupCount == 0 {
+                    Text("No matching duplicate groups.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(viewModel.filteredDuplicateGroups) { group in
+                        Section {
+                            ForEach(group.files) { file in
+                                DuplicateFileRow(
+                                    file: file,
+                                    isSelected: viewModel.selectedDuplicateFileIDs.contains(file.id),
+                                    isRecent: viewModel.isRecent(file.modifiedAt),
+                                    formattedSize: formatBytes(file.size),
+                                    onToggle: {
+                                        viewModel.toggleDuplicateSelection(file)
+                                    },
+                                    onReveal: {
+                                        viewModel.revealInFinder(file.url)
+                                    },
+                                    onQuickLook: {
+                                        viewModel.quickLook(file.url)
+                                    }
+                                )
+                                .padding(.vertical, 2)
+                            }
+                        } header: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(group.files.count) files, each \(formatBytes(group.fileSize))")
+                                Text("Can reclaim \(formatBytes(group.reclaimableBytes))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
             }
+            .listStyle(.inset)
+
+            if viewModel.hasMoreDuplicateGroups {
+                Button("Show more") {
+                    viewModel.showMoreDuplicateGroups()
+                }
+            }
         }
-        .listStyle(.inset)
     }
 
     private var largeFilesTab: some View {
@@ -212,6 +246,7 @@ struct ContentView: View {
                                 Text(file.url.lastPathComponent)
                                     .font(.headline)
                                 Spacer()
+                                itemActionButtons(for: file.url)
                                 Text(formatBytes(file.size))
                                     .font(.subheadline.weight(.semibold))
                             }
@@ -233,6 +268,9 @@ struct ContentView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    .contextMenu {
+                        itemContextMenu(for: file.url)
+                    }
                 }
             }
         }
@@ -252,6 +290,7 @@ struct ContentView: View {
                                 .font(.headline)
                                 .textSelection(.enabled)
                             Spacer()
+                            itemActionButtons(for: folder.url)
                             Text(formatBytes(folder.totalBytes))
                                 .font(.subheadline.weight(.semibold))
                         }
@@ -260,6 +299,9 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
+                    .contextMenu {
+                        itemContextMenu(for: folder.url)
+                    }
                 }
             }
         }
@@ -290,6 +332,7 @@ struct ContentView: View {
                                 Text(item.displayName)
                                     .font(.headline)
                                 Spacer()
+                                itemActionButtons(for: item.url)
                                 Text(formatBytes(item.sizeBytes))
                                     .font(.subheadline.weight(.semibold))
                             }
@@ -306,6 +349,9 @@ struct ContentView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    .contextMenu {
+                        itemContextMenu(for: item.url)
+                    }
                 }
             }
         }
@@ -349,6 +395,7 @@ struct ContentView: View {
                                         .background(Color.orange.opacity(0.12), in: Capsule())
                                 }
                                 Spacer()
+                                itemActionButtons(for: item.url)
                                 Text(formatBytes(item.sizeBytes))
                                     .font(.subheadline.weight(.semibold))
                             }
@@ -369,6 +416,9 @@ struct ContentView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    .contextMenu {
+                        itemContextMenu(for: item.url)
+                    }
                 }
             }
         }
@@ -406,11 +456,20 @@ struct ContentView: View {
                         }
 
                         ForEach(entry.files, id: \.self) { file in
-                            Text(file.originalPath)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .lineLimit(2)
+                            let originalURL = URL(fileURLWithPath: file.originalPath)
+                            let originalExists = FileManager.default.fileExists(atPath: originalURL.path)
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(file.originalPath)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                Spacer(minLength: 6)
+                                itemActionButtons(for: originalURL, revealDisabled: !originalExists)
+                            }
+                            .contextMenu {
+                                itemContextMenu(for: originalURL, revealDisabled: !originalExists)
+                            }
                         }
                     }
                     .padding(.vertical, 2)
@@ -418,6 +477,71 @@ struct ContentView: View {
             }
         }
         .listStyle(.inset)
+    }
+
+    private var protectedTab: some View {
+        List {
+            if viewModel.whitelistPaths.isEmpty {
+                Text("No extra protected paths yet. Select items and click Protect selected.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.whitelistPaths, id: \.path) { url in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(url.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                        Spacer()
+                        itemActionButtons(for: url)
+                        Button("Remove") {
+                            viewModel.unprotectPath(url)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 2)
+                    .contextMenu {
+                        itemContextMenu(for: url)
+                    }
+                }
+            }
+        }
+        .listStyle(.inset)
+    }
+
+    private func itemActionButtons(for url: URL, revealDisabled: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                viewModel.quickLook(url)
+            } label: {
+                Image(systemName: "eye")
+            }
+            .buttonStyle(.plain)
+            .help("Quick Look")
+
+            Button {
+                viewModel.revealInFinder(url)
+            } label: {
+                Image(systemName: "folder")
+            }
+            .buttonStyle(.plain)
+            .help("Show in Finder")
+            .disabled(revealDisabled)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(for url: URL, revealDisabled: Bool = false) -> some View {
+        Button("Quick Look") {
+            viewModel.quickLook(url)
+        }
+
+        Button("Show in Finder") {
+            viewModel.revealInFinder(url)
+        }
+        .disabled(revealDisabled)
     }
 
     private func statCard(title: String, value: String) -> some View {
@@ -447,6 +571,50 @@ struct ContentView: View {
             .padding(.vertical, 2)
             .background(Color.orange.opacity(0.12), in: Capsule())
     }
+
+    @ViewBuilder
+    private func trashPreviewSheet(_ preview: ScanViewModel.TrashPreview) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Confirm Move to Trash")
+                .font(.title3.weight(.semibold))
+            Text("\(preview.count) item(s) • \(formatBytes(preview.totalBytes))")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            List(preview.items.prefix(20)) { item in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.path)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                    Text(formatBytes(item.size))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(minHeight: 280)
+
+            if preview.count > 20 {
+                Text("Showing first 20 paths.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    viewModel.clearTrashPreview()
+                }
+                Button("Confirm") {
+                    viewModel.moveSelectedToTrash()
+                    viewModel.clearTrashPreview()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 760, minHeight: 480)
+    }
 }
 
 private struct DuplicateFileRow: View {
@@ -455,6 +623,8 @@ private struct DuplicateFileRow: View {
     let isRecent: Bool
     let formattedSize: String
     let onToggle: () -> Void
+    let onReveal: () -> Void
+    let onQuickLook: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -464,8 +634,26 @@ private struct DuplicateFileRow: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(file.url.lastPathComponent)
-                    .font(.headline)
+                HStack {
+                    Text(file.url.lastPathComponent)
+                        .font(.headline)
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Button(action: onQuickLook) {
+                            Image(systemName: "eye")
+                        }
+                        .buttonStyle(.plain)
+                        .help("Quick Look")
+
+                        Button(action: onReveal) {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.plain)
+                        .help("Show in Finder")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
                 Text(file.url.path)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -482,6 +670,10 @@ private struct DuplicateFileRow: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             }
+        }
+        .contextMenu {
+            Button("Quick Look", action: onQuickLook)
+            Button("Show in Finder", action: onReveal)
         }
     }
 

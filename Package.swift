@@ -15,7 +15,11 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "CleanerDuplicateAnalyzer",
-            path: "Sources/CleanerDuplicateAnalyzer"
+            path: "Sources/CleanerDuplicateAnalyzer",
+            linkerSettings: [
+                .linkedFramework("QuickLook"),
+                .linkedFramework("QuickLookUI")
+            ]
         ),
         .testTarget(
             name: "CleanerDuplicateAnalyzerTests",

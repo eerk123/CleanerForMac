@@ -22,3 +22,8 @@ protocol Trashing {
     func moveToTrash(urls: [URL]) -> TrashResult
     func restore(items: [TrashedItem]) -> (restoredCount: Int, failures: [TrashFailure])
 }
+
+protocol FilePreviewing {
+    func revealInFinder(url: URL)
+    func quickLook(url: URL)
+}

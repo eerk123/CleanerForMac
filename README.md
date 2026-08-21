@@ -23,6 +23,7 @@ swift test
 Notes:
 - When scanning broad locations (especially your Home directory), macOS privacy controls may require granting Full Disk Access to the terminal/Xcode process running the executable.
 - The app can skip unreadable files and reports how many were skipped.
+- This remains an unsigned SwiftPM executable (not a signed `.app` bundle with `Info.plist`/entitlements), so Full Disk Access may still be required for wider scans.
 
 ## Features
 
@@ -31,6 +32,9 @@ Notes:
     - Quick grouping by file size + SHA256 of the first 4 KB.
     - Full-file SHA256 hashing for remaining candidates.
   - Full hashing runs in parallel (up to active CPU core count).
+  - The Duplicates list renders the top 200 groups (sorted by reclaimable size) at a time for responsiveness on very large scans.
+  - Search supports case-insensitive matching by file name or full path.
+  - Use `Show more` to load the next batch of duplicate groups.
   - `Auto-select recommended duplicates` selects duplicate copies while leaving one copy per group unselected.
   - Files modified within the recent window (7 days) are not auto-selected and show a `Recent` badge.
   - Selected files are moved to Trash via `FileManager.trashItem`.
@@ -38,6 +42,7 @@ Notes:
 - **Large Files / Large Folders**
   - `Large Files` tab lists the largest files found in the scan root.
   - `Large Folders` tab aggregates folder usage by total bytes and file count.
+  - Item rows support `Quick Look` and `Show in Finder` via compact icon actions and context menus.
 
 - **System Junk**
   - `Scan System Junk` checks curated locations:
@@ -74,6 +79,10 @@ Notes:
 - Known junk roots are allowlisted so curated junk locations can still be moved to Trash.
 - Unreadable files are skipped during scans and counted in the UI.
 - Recent items are intentionally not auto-selected by recommendation actions.
+- User-protected whitelist paths persist at `~/Library/Application Support/CleanerDuplicateAnalyzer/whitelist.json`.
+- Use `Protect selected` to add extra protected paths and manage them in the `Protected` tab.
+- `Move Selected to Trash` now opens a preview/confirmation sheet before any files are moved.
+- After successful trash operations, duplicate groups and large-file lists remove moved items immediately (without waiting for a rescan).
 
 ## Project Layout
 
@@ -89,6 +98,7 @@ Notes:
 │  ├─ ProjectArtifactScanner.swift
 │  ├─ TrashService.swift
 │  ├─ OperationLog.swift
+│  ├─ WhitelistStore.swift
 │  ├─ Protocols.swift
 │  ├─ ScanModels.swift
 │  ├─ JunkModels.swift
