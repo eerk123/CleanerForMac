@@ -10,7 +10,6 @@ enum JunkCategory: String, CaseIterable {
     case pubCache = "Pub Cache"
     case cocoaPodsCache = "CocoaPods Cache"
     case npmCache = "npm Cache"
-    case trash = "Trash"
 }
 
 struct JunkItem: Identifiable, Hashable {
@@ -89,14 +88,8 @@ enum JunkRules {
         JunkRule(
             category: .npmCache,
             displayName: "npm Cache",
-            homeRelativePath: ".npm",
+            homeRelativePath: ".npm/_cacache",
             detail: "npm cache - re-downloaded"
-        ),
-        JunkRule(
-            category: .trash,
-            displayName: "Trash",
-            homeRelativePath: ".Trash",
-            detail: "Items already in Trash"
         )
     ]
 

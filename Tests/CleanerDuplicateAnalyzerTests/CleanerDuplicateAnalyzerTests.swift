@@ -39,13 +39,56 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         try sameContent.write(to: dup2)
         try differentContent.write(to: unique)
 
-        let summary = try await analyzer.analyze(config: .default(rootURL: root)) { _ in
+        let summary = try await analyzer.analyze(config: .default(rootURL: root, minIndexedFileSizeBytes: 1)) { _ in
             // Ignore progress events in unit tests.
         }
 
         XCTAssertEqual(summary.duplicateGroups.count, 1)
         let groupURLs = Set(summary.duplicateGroups[0].files.map { $0.url.standardizedFileURL })
         XCTAssertEqual(groupURLs, Set([dup1.standardizedFileURL, dup2.standardizedFileURL]))
+    }
+
+    func testAnalyzeCountsSmallFilesInTotalsButDoesNotIndexThemForDuplicates() async throws {
+        let analyzer = StorageAnalyzer()
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sameContent = Data("small-duplicate".utf8)
+        try sameContent.write(to: root.appendingPathComponent("a.txt"))
+        try sameContent.write(to: root.appendingPathComponent("b.txt"))
+
+        let summary = try await analyzer.analyze(config: .default(rootURL: root, minIndexedFileSizeBytes: 1024)) { _ in
+            // Ignore progress events in unit tests.
+        }
+
+        XCTAssertEqual(summary.scannedFileCount, 2)
+        XCTAssertEqual(summary.totalBytes, sameContent.count * 2)
+        XCTAssertTrue(summary.duplicateGroups.isEmpty)
+        XCTAssertTrue(summary.largeFiles.isEmpty)
+    }
+
+    func testAnalyzeOrdersDuplicateGroupWithOriginalFirst() async throws {
+        let analyzer = StorageAnalyzer()
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let backups = root.appendingPathComponent("Backups", isDirectory: true)
+        let documents = root.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: backups, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+
+        let content = Data("same-bytes".utf8)
+        let backupCopy = backups.appendingPathComponent("report.pdf")
+        let original = documents.appendingPathComponent("report.pdf")
+        try content.write(to: backupCopy)
+        try content.write(to: original)
+
+        let summary = try await analyzer.analyze(config: .default(rootURL: root, minIndexedFileSizeBytes: 1)) { _ in
+            // Ignore progress events in unit tests.
+        }
+
+        let group = try XCTUnwrap(summary.duplicateGroups.first)
+        XCTAssertEqual(group.files.first?.url.standardizedFileURL, original.standardizedFileURL)
     }
 
     func testAnalyzeBuildsLargeFolderTotalsAcrossParentDirectories() async throws {
@@ -67,23 +110,42 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         try Data(repeating: 0x2, count: 20).write(to: subFile)
         try Data(repeating: 0x3, count: 5).write(to: otherFile)
 
-        let summary = try await analyzer.analyze(config: .default(rootURL: root)) { _ in
+        let summary = try await analyzer.analyze(config: .default(rootURL: root, minIndexedFileSizeBytes: 1)) { _ in
             // Ignore progress events in unit tests.
         }
 
         let foldersByURL = Dictionary(
             uniqueKeysWithValues: summary.largeFolders.map { ($0.url.standardizedFileURL, $0) }
         )
-        let rootFolder = try XCTUnwrap(foldersByURL[root.standardizedFileURL])
         let parentFolder = try XCTUnwrap(foldersByURL[parent.standardizedFileURL])
         let subFolder = try XCTUnwrap(foldersByURL[sub.standardizedFileURL])
 
-        XCTAssertEqual(rootFolder.totalBytes, 35)
-        XCTAssertEqual(rootFolder.fileCount, 3)
+        XCTAssertNil(foldersByURL[root.standardizedFileURL], "Scan root should not be listed")
+        XCTAssertEqual(summary.totalBytes, 35)
+        XCTAssertEqual(summary.scannedFileCount, 3)
         XCTAssertEqual(parentFolder.totalBytes, 30)
         XCTAssertEqual(parentFolder.fileCount, 2)
         XCTAssertEqual(subFolder.totalBytes, 20)
         XCTAssertEqual(subFolder.fileCount, 1)
+    }
+
+    func testAnalyzeHidesFoldersWhoseSizeIsDominatedByOneChild() async throws {
+        let analyzer = StorageAnalyzer()
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let wrapper = root.appendingPathComponent("wrapper", isDirectory: true)
+        let leaf = wrapper.appendingPathComponent("leaf", isDirectory: true)
+        try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
+        try Data(repeating: 0x1, count: 1).write(to: wrapper.appendingPathComponent("tiny.bin"))
+        try Data(repeating: 0x2, count: 100).write(to: leaf.appendingPathComponent("big.bin"))
+
+        let summary = try await analyzer.analyze(config: .default(rootURL: root, minIndexedFileSizeBytes: 1)) { _ in
+            // Ignore progress events in unit tests.
+        }
+
+        let listedURLs = summary.largeFolders.map(\.url.standardizedFileURL)
+        XCTAssertEqual(listedURLs, [leaf.standardizedFileURL])
     }
 
     func testTrashServiceRejectsProtectedPath() {
@@ -177,10 +239,10 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
                 detail: "npm cache - re-downloaded"
             ),
             JunkRule(
-                category: .trash,
-                displayName: "Trash",
-                homeRelativePath: ".Trash",
-                detail: "Items already in Trash"
+                category: .gradleCache,
+                displayName: "Gradle Cache",
+                homeRelativePath: ".gradle/caches",
+                detail: "Missing on disk, so it must not be reported"
             )
         ]
 
@@ -197,6 +259,23 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         XCTAssertEqual(items[1].fileCount, 1)
     }
 
+    func testCuratedJunkRulesTargetNpmCacheOnlyAndSkipTrash() {
+        let home = URL(fileURLWithPath: "/Users/tester", isDirectory: true)
+        let paths = JunkRules.curated.map { $0.resolvedURL(homeDirectory: home).path }
+
+        XCTAssertTrue(paths.contains("/Users/tester/.npm/_cacache"))
+        XCTAssertFalse(paths.contains("/Users/tester/.npm"))
+        XCTAssertFalse(paths.contains("/Users/tester/.Trash"))
+    }
+
+    func testTrashServiceProtectsUserTrashFolder() {
+        let service = TrashService(whitelist: MockWhitelistStore())
+        let trashURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".Trash", isDirectory: true)
+
+        XCTAssertThrowsError(try service._validateCanTrashForTesting(url: trashURL))
+    }
+
     func testProjectArtifactScannerFindsArtifactsWithProjectNamesAndSortsBySize() async throws {
         let root = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -205,6 +284,8 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         let proj2Artifact = root.appendingPathComponent("proj2/build", isDirectory: true)
         try FileManager.default.createDirectory(at: proj1Artifact, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: proj2Artifact, withIntermediateDirectories: true)
+        try writeMarker("package.json", in: root.appendingPathComponent("proj1", isDirectory: true))
+        try writeMarker("build.gradle", in: root.appendingPathComponent("proj2", isDirectory: true))
 
         try Data(repeating: 0x1, count: 40).write(to: proj1Artifact.appendingPathComponent("a.bin"))
         try Data(repeating: 0x2, count: 30).write(to: proj1Artifact.appendingPathComponent("b.bin"))
@@ -232,6 +313,7 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         let outerArtifact = root.appendingPathComponent("proj/node_modules", isDirectory: true)
         let nestedArtifact = outerArtifact.appendingPathComponent("pkg/node_modules", isDirectory: true)
         try FileManager.default.createDirectory(at: nestedArtifact, withIntermediateDirectories: true)
+        try writeMarker("package.json", in: root.appendingPathComponent("proj", isDirectory: true))
 
         try Data(repeating: 0x1, count: 5).write(to: outerArtifact.appendingPathComponent("outer.bin"))
         try Data(repeating: 0x2, count: 7).write(to: nestedArtifact.appendingPathComponent("inner.bin"))
@@ -257,6 +339,8 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         let oldArtifact = root.appendingPathComponent("old-proj/build", isDirectory: true)
         try FileManager.default.createDirectory(at: recentArtifact, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: oldArtifact, withIntermediateDirectories: true)
+        try writeMarker("package.json", in: root.appendingPathComponent("recent-proj", isDirectory: true))
+        try writeMarker("build.gradle", in: root.appendingPathComponent("old-proj", isDirectory: true))
 
         try Data(repeating: 0x1, count: 1).write(to: recentArtifact.appendingPathComponent("a.bin"))
         try Data(repeating: 0x2, count: 1).write(to: oldArtifact.appendingPathComponent("b.bin"))
@@ -278,6 +362,24 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         let byProjectName = Dictionary(uniqueKeysWithValues: items.map { ($0.projectName, $0) })
         XCTAssertEqual(byProjectName["recent-proj"]?.isRecent, true)
         XCTAssertEqual(byProjectName["old-proj"]?.isRecent, false)
+    }
+
+    func testProjectArtifactScannerIgnoresGenericNamesWithoutProjectMarkers() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for name in ["build", "dist", "target", "Pods", "venv"] {
+            let folder = root.appendingPathComponent("Work/\(name)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(repeating: 0x1, count: 10).write(to: folder.appendingPathComponent("important.doc"))
+        }
+
+        let scanner = ProjectArtifactScanner()
+        let items = try await scanner.scan(roots: [root]) { _ in
+            // Ignore progress messages in tests.
+        }
+
+        XCTAssertTrue(items.isEmpty, "Found: \(items.map(\.url.path))")
     }
 
     func testTrashServiceAllowsKnownJunkPathButProtectsOtherLibraryPaths() throws {
@@ -326,14 +428,14 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
             ]
         )
 
-        store.append(entryOne)
-        store.append(entryTwo)
+        try store.append(entryOne)
+        try store.append(entryTwo)
 
-        let loaded = store.load()
+        let loaded = try store.load()
         XCTAssertEqual(loaded, [entryOne, entryTwo])
 
-        store.markUndone(id: entryOne.id)
-        let updated = store.load()
+        try store.markUndone(id: entryOne.id)
+        let updated = try store.load()
         XCTAssertEqual(updated.count, 2)
         XCTAssertEqual(updated.first(where: { $0.id == entryOne.id })?.isUndone, true)
         XCTAssertEqual(updated.first(where: { $0.id == entryTwo.id })?.isUndone, false)
@@ -349,18 +451,52 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         let nested = base.appendingPathComponent("node_modules/pkg/index.js")
         let other = tempDirectory.appendingPathComponent("other", isDirectory: true)
 
-        store.add([base, other])
-        let loaded = store.load().map(\.standardizedFileURL.path)
+        try store.add([base, other])
+        let loaded = try store.load().map(\.standardizedFileURL.path)
 
         XCTAssertEqual(Set(loaded), Set([base.standardizedFileURL.path, other.standardizedFileURL.path]))
-        XCTAssertTrue(store.contains(nested))
-        XCTAssertTrue(store.contains(base))
-        XCTAssertFalse(store.contains(tempDirectory.appendingPathComponent("outside.txt")))
+        XCTAssertTrue(try store.contains(nested))
+        XCTAssertTrue(try store.contains(base))
+        XCTAssertFalse(try store.contains(tempDirectory.appendingPathComponent("outside.txt")))
 
-        store.remove(base)
-        let loadedAfterRemove = store.load().map(\.standardizedFileURL.path)
+        try store.remove(base)
+        let loadedAfterRemove = try store.load().map(\.standardizedFileURL.path)
         XCTAssertEqual(Set(loadedAfterRemove), Set([other.standardizedFileURL.path]))
-        XCTAssertFalse(store.contains(nested))
+        XCTAssertFalse(try store.contains(nested))
+    }
+
+    func testCorruptedWhitelistFailsClosedAndIsNotOverwritten() throws {
+        let tempDirectory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+        let whitelistURL = tempDirectory.appendingPathComponent("whitelist.json")
+        let corrupted = Data("not json".utf8)
+        try corrupted.write(to: whitelistURL)
+        let store = WhitelistStore(fileURL: whitelistURL)
+
+        XCTAssertThrowsError(try store.load())
+        XCTAssertThrowsError(try store.add([tempDirectory.appendingPathComponent("new")]))
+        XCTAssertEqual(try Data(contentsOf: whitelistURL), corrupted)
+
+        let fileURL = tempDirectory.appendingPathComponent("keep.txt")
+        try Data("keep-me".utf8).write(to: fileURL)
+        let result = TrashService(whitelist: store).moveToTrash(urls: [fileURL])
+
+        XCTAssertEqual(result.movedCount, 0)
+        XCTAssertEqual(result.failures.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    func testCorruptedOperationLogIsNotOverwrittenByAppend() throws {
+        let tempDirectory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+        let fileURL = tempDirectory.appendingPathComponent("operations.json")
+        let corrupted = Data("not json".utf8)
+        try corrupted.write(to: fileURL)
+        let store = OperationLogStore(fileURL: fileURL)
+        let entry = OperationEntry(id: UUID(), date: Date(), isUndone: false, files: [])
+
+        XCTAssertThrowsError(try store.append(entry))
+        XCTAssertEqual(try Data(contentsOf: fileURL), corrupted)
     }
 
     func testTrashServiceRejectsWhitelistedPathWithoutDeletingFile() throws {
@@ -741,7 +877,114 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
     }
 
     @MainActor
-    func testScanProjectArtifactsAutoSelectsOnlyNonRecentItems() async {
+    func testSelectRecommendedDuplicatesKeepsOriginalOverAlphabeticallyEarlierBackup() {
+        let backupCopy = DuplicateFile(url: URL(fileURLWithPath: "/Users/test/Backups/report.pdf"), size: 10, modifiedAt: nil)
+        let original = DuplicateFile(url: URL(fileURLWithPath: "/Users/test/Documents/report.pdf"), size: 10, modifiedAt: nil)
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 2,
+            totalBytes: 20,
+            duplicateGroups: [DuplicateGroup(hash: "g", files: [backupCopy, original])],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+
+        viewModel.selectRecommendedDuplicates()
+
+        XCTAssertEqual(viewModel.selectedDuplicateFileIDs, [backupCopy.id])
+    }
+
+    @MainActor
+    func testSelectRecommendedDuplicatesNeverSelectsWholeGroup() {
+        let older = DuplicateFile(
+            url: URL(fileURLWithPath: "/tmp/b/photo.jpg"),
+            size: 10,
+            modifiedAt: Date(timeIntervalSince1970: 1_000_000)
+        )
+        let newer = DuplicateFile(
+            url: URL(fileURLWithPath: "/tmp/a/photo.jpg"),
+            size: 10,
+            modifiedAt: Date(timeIntervalSince1970: 2_000_000)
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 2,
+            totalBytes: 20,
+            duplicateGroups: [DuplicateGroup(hash: "g", files: [newer, older])],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+        viewModel.selectedDuplicateFileIDs = [older.id]
+
+        viewModel.selectRecommendedDuplicates()
+
+        XCTAssertEqual(viewModel.selectedDuplicateFileIDs, [newer.id])
+    }
+
+    @MainActor
+    func testSelectedPathsInsideAnotherSelectedFolderAreCountedOnce() {
+        let caches = JunkItem(
+            url: URL(fileURLWithPath: "/Users/test/Library/Caches"),
+            sizeBytes: 100,
+            fileCount: 10,
+            category: .userCaches,
+            displayName: "User Caches",
+            detail: ""
+        )
+        let pods = JunkItem(
+            url: URL(fileURLWithPath: "/Users/test/Library/Caches/CocoaPods"),
+            sizeBytes: 40,
+            fileCount: 4,
+            category: .cocoaPodsCache,
+            displayName: "CocoaPods Cache",
+            detail: ""
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+        viewModel.systemJunkItems = [caches, pods]
+        viewModel.selectRecommendedJunk()
+
+        XCTAssertEqual(viewModel.selectedURLsToTrash.map(\.path), [caches.url.path])
+        XCTAssertEqual(viewModel.selectedReclaimableBytes, 100)
+    }
+
+    @MainActor
+    func testProtectSelectedPathsReportsErrorWhenSaveFails() {
+        let file = DuplicateFile(url: URL(fileURLWithPath: "/tmp/protect-me.bin"), size: 1, modifiedAt: nil)
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService(),
+            whitelist: FailingWhitelistStore()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 1,
+            totalBytes: 1,
+            duplicateGroups: [DuplicateGroup(hash: "g", files: [file])],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+        viewModel.selectedDuplicateFileIDs = [file.id]
+
+        viewModel.protectSelectedPaths()
+
+        XCTAssertNil(viewModel.lastActionText)
+        XCTAssertNotNil(viewModel.lastError)
+        XCTAssertTrue(viewModel.whitelistPaths.isEmpty)
+    }
+
+    @MainActor
+    func testScanProjectArtifactsDoesNotAutoSelectButSelectAllSkipsRecent() async {
         let nonRecent = ProjectArtifactItem(
             url: URL(fileURLWithPath: "/tmp/proj1/node_modules"),
             projectName: "proj1",
@@ -773,12 +1016,14 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         }
 
         XCTAssertEqual(viewModel.projectArtifactItems.count, 2)
+        XCTAssertTrue(viewModel.selectedPurgeItemIDs.isEmpty)
+
+        viewModel.selectAllPurgeExceptRecent()
         XCTAssertEqual(viewModel.selectedPurgeItemIDs, Set([nonRecent.id]))
-        XCTAssertFalse(viewModel.selectedPurgeItemIDs.contains(recent.id))
     }
 
     @MainActor
-    func testMoveSelectedToTrashLogsOperationAndUndoRestores() throws {
+    func testMoveSelectedToTrashLogsOperationAndUndoRestores() async throws {
         let originalURL = URL(fileURLWithPath: "/tmp/move-and-undo.bin")
         let trashedURL = URL(fileURLWithPath: "/tmp/.Trash/move-and-undo.bin")
         let duplicate = DuplicateFile(url: originalURL, size: 128, modifiedAt: nil)
@@ -807,8 +1052,9 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         viewModel.summary = summary
         viewModel.selectedDuplicateFileIDs = [duplicate.id]
 
-        viewModel.moveSelectedToTrash()
+        await viewModel.moveSelectedToTrash()
 
+        XCTAssertFalse(viewModel.isPerformingFileOperation)
         XCTAssertEqual(viewModel.operationHistory.count, 1)
         let entry = try XCTUnwrap(viewModel.operationHistory.first)
         XCTAssertEqual(entry.fileCount, 1)
@@ -817,7 +1063,7 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         XCTAssertEqual(entry.files.first?.trashedPath, trashedURL.path)
         XCTAssertEqual(operationLog.appendedEntries.count, 1)
 
-        viewModel.undoOperation(entry)
+        await viewModel.undoOperation(entry)
 
         XCTAssertEqual(trashService.restoreCalls.count, 1)
         XCTAssertEqual(trashService.restoreCalls.first?.first?.originalURL, originalURL)
@@ -826,7 +1072,39 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
     }
 
     @MainActor
-    func testMoveSelectedToTrashPrunesSummaryDuplicateGroupsAndLargeFiles() {
+    func testMoveSelectedToTrashReportsHistorySaveFailure() async {
+        let originalURL = URL(fileURLWithPath: "/tmp/log-fails.bin")
+        let duplicate = DuplicateFile(url: originalURL, size: 8, modifiedAt: nil)
+        let trashService = MockTrashService(
+            moveResult: TrashResult(
+                movedCount: 1,
+                movedItems: [TrashedItem(originalURL: originalURL, trashedURL: URL(fileURLWithPath: "/tmp/.Trash/log-fails.bin"))],
+                failures: []
+            )
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: trashService,
+            operationLog: FailingOperationLogStore()
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 1,
+            totalBytes: 8,
+            duplicateGroups: [DuplicateGroup(hash: "g", files: [duplicate])],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+        viewModel.selectedDuplicateFileIDs = [duplicate.id]
+
+        await viewModel.moveSelectedToTrash()
+
+        XCTAssertEqual(viewModel.operationHistory.count, 1)
+        XCTAssertTrue(viewModel.lastError?.contains("History was not saved") == true)
+    }
+
+    @MainActor
+    func testMoveSelectedToTrashPrunesSummaryDuplicateGroupsAndLargeFiles() async {
         let selectedURL = URL(fileURLWithPath: "/tmp/selected.bin")
         let siblingURL = URL(fileURLWithPath: "/tmp/sibling.bin")
         let otherLargeURL = URL(fileURLWithPath: "/tmp/other-large.bin")
@@ -857,10 +1135,201 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         )
         viewModel.selectedDuplicateFileIDs = [selectedDuplicate.id]
 
-        viewModel.moveSelectedToTrash()
+        await viewModel.moveSelectedToTrash()
 
         XCTAssertEqual(viewModel.summary?.duplicateGroups.count, 0)
         XCTAssertEqual(viewModel.summary?.largeFiles.map(\.url.standardizedFileURL.path), [otherLargeURL.standardizedFileURL.path])
+    }
+
+    func testDefaultRootsOmitsWorkspaceNestedInsideDevelopment() throws {
+        let home = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.createDirectory(
+            at: home.appendingPathComponent("Development/workspace", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: home.appendingPathComponent("Desktop", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let roots = Set(ProjectArtifactScanDefaults.defaultRoots(homeDirectory: home).map(\.standardizedFileURL.path))
+        XCTAssertTrue(roots.contains(home.appendingPathComponent("Development").standardizedFileURL.path))
+        XCTAssertTrue(roots.contains(home.appendingPathComponent("Desktop").standardizedFileURL.path))
+        XCTAssertFalse(roots.contains(home.appendingPathComponent("Development/workspace").standardizedFileURL.path))
+    }
+
+    func testProjectArtifactScannerDedupesArtifactFoundFromOverlappingRoots() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let development = root.appendingPathComponent("Development", isDirectory: true)
+        let workspace = development.appendingPathComponent("workspace", isDirectory: true)
+        let artifact = workspace.appendingPathComponent("proj/node_modules", isDirectory: true)
+        try FileManager.default.createDirectory(at: artifact, withIntermediateDirectories: true)
+        try writeMarker("package.json", in: workspace.appendingPathComponent("proj", isDirectory: true))
+        try Data(repeating: 0x1, count: 12).write(to: artifact.appendingPathComponent("a.bin"))
+
+        let scanner = ProjectArtifactScanner()
+        let items = try await scanner.scan(roots: [development, workspace]) { _ in
+            // Ignore progress messages in tests.
+        }
+
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].projectName, "proj")
+        XCTAssertEqual(items[0].sizeBytes, 12)
+    }
+
+    @MainActor
+    func testDuplicateProjectArtifactsCollapseInsteadOfCrashingLookup() {
+        let url = URL(fileURLWithPath: "/tmp/proj/node_modules")
+        let first = ProjectArtifactItem(
+            url: url,
+            projectName: "proj",
+            kind: .nodeModules,
+            sizeBytes: 40,
+            fileCount: 2,
+            lastModified: nil,
+            isRecent: false
+        )
+        let duplicate = ProjectArtifactItem(
+            url: url,
+            projectName: "proj",
+            kind: .nodeModules,
+            sizeBytes: 40,
+            fileCount: 2,
+            lastModified: nil,
+            isRecent: false
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: MockTrashService()
+        )
+
+        viewModel.projectArtifactItems = [first, duplicate]
+
+        XCTAssertEqual(viewModel.projectArtifactItems.count, 1)
+        XCTAssertEqual(viewModel.purgeItemByID.count, 1)
+        XCTAssertEqual(viewModel.purgeItemByID[first.id]?.size, 40)
+    }
+
+    @MainActor
+    func testCancelScanStaysCancelledAfterTheTaskEnds() async throws {
+        let analyzer = CancelAwareAnalyzer()
+        let viewModel = ScanViewModel(
+            analyzer: analyzer,
+            trashService: MockTrashService()
+        )
+
+        viewModel.startScan()
+        viewModel.cancelScan()
+        for _ in 0 ..< 50 where !analyzer.didFinish {
+            await Task.yield()
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertTrue(analyzer.didFinish)
+        XCTAssertEqual(viewModel.statusText, "Scan cancelled.")
+        XCTAssertNil(viewModel.lastError)
+        XCTAssertFalse(viewModel.isScanning)
+    }
+
+    @MainActor
+    func testCancelProjectPurgeStaysCancelledAfterTheTaskEnds() async throws {
+        let scanner = CancelAwarePurgeScanner()
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            purgeScanner: scanner,
+            trashService: MockTrashService()
+        )
+
+        viewModel.scanProjectArtifacts()
+        viewModel.cancelScan()
+        for _ in 0 ..< 50 where !scanner.didFinish {
+            await Task.yield()
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertTrue(scanner.didFinish)
+        XCTAssertEqual(viewModel.statusText, "Scan cancelled.")
+        XCTAssertNil(viewModel.lastError)
+        XCTAssertFalse(viewModel.isScanningPurge)
+    }
+
+    @MainActor
+    func testMoveSelectedToTrashKeepsSelectionWhenNothingMoves() async {
+        let url = URL(fileURLWithPath: "/tmp/keep-selected.bin")
+        let file = DuplicateFile(url: url, size: 10, modifiedAt: nil)
+        let trashService = MockTrashService(
+            moveResult: TrashResult(
+                movedCount: 0,
+                movedItems: [],
+                failures: [TrashFailure(url: url, message: "Protected path cannot be moved to Trash: \(url.path)")]
+            )
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: trashService
+        )
+        viewModel.summary = ScanSummary(
+            scannedFileCount: 1,
+            totalBytes: 10,
+            duplicateGroups: [DuplicateGroup(hash: "g", files: [file])],
+            largeFiles: [],
+            largeFolders: [],
+            skippedFileCount: 0
+        )
+        viewModel.selectedDuplicateFileIDs = [file.id]
+
+        await viewModel.moveSelectedToTrash()
+
+        XCTAssertEqual(viewModel.selectedDuplicateFileIDs, [file.id])
+        XCTAssertEqual(trashService.moveCalls.count, 1)
+        XCTAssertNotNil(viewModel.lastError)
+    }
+
+    @MainActor
+    func testMoveSelectedToTrashDropsOnlyTheItemThatMoved() async {
+        let movedURL = URL(fileURLWithPath: "/tmp/moved-junk")
+        let blockedURL = URL(fileURLWithPath: "/tmp/blocked-junk")
+        let moved = JunkItem(
+            url: movedURL,
+            sizeBytes: 30,
+            fileCount: 1,
+            category: .userCaches,
+            displayName: "Moved",
+            detail: "cache"
+        )
+        let blocked = JunkItem(
+            url: blockedURL,
+            sizeBytes: 20,
+            fileCount: 1,
+            category: .systemLogs,
+            displayName: "Blocked",
+            detail: "logs"
+        )
+        let trashService = MockTrashService(
+            moveResult: TrashResult(
+                movedCount: 1,
+                movedItems: [TrashedItem(originalURL: movedURL, trashedURL: URL(fileURLWithPath: "/tmp/.Trash/moved-junk"))],
+                failures: [TrashFailure(url: blockedURL, message: "Protected path cannot be moved to Trash: \(blockedURL.path)")]
+            )
+        )
+        let viewModel = ScanViewModel(
+            analyzer: MockStorageAnalyzer(summary: .empty),
+            trashService: trashService
+        )
+        viewModel.systemJunkItems = [moved, blocked]
+        viewModel.selectedJunkItemIDs = [moved.id, blocked.id]
+
+        await viewModel.moveSelectedToTrash()
+
+        XCTAssertEqual(viewModel.systemJunkItems.map(\.id), [blocked.id])
+        XCTAssertEqual(viewModel.selectedJunkItemIDs, [blocked.id])
+    }
+
+    private func writeMarker(_ name: String, in directory: URL) throws {
+        try Data("{}".utf8).write(to: directory.appendingPathComponent(name))
     }
 
     private func makeTempDirectory() throws -> URL {
@@ -874,6 +1343,54 @@ final class CleanerDuplicateAnalyzerTests: XCTestCase {
         let primary = DuplicateFile(url: URL(fileURLWithPath: primaryPath), size: 1, modifiedAt: nil)
         let duplicate = DuplicateFile(url: URL(fileURLWithPath: duplicatePath), size: 1, modifiedAt: nil)
         return DuplicateGroup(hash: hash, files: [primary, duplicate])
+    }
+}
+
+private final class CancelAwareAnalyzer: StorageAnalyzing {
+    private let lock = NSLock()
+    private var finished = false
+
+    var didFinish: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    func analyze(
+        config _: ScanConfig,
+        progress _: @escaping @Sendable (ScanProgressEvent) async -> Void
+    ) async throws -> ScanSummary {
+        defer {
+            lock.lock()
+            finished = true
+            lock.unlock()
+        }
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        return .empty
+    }
+}
+
+private final class CancelAwarePurgeScanner: PurgeScanning {
+    private let lock = NSLock()
+    private var finished = false
+
+    var didFinish: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    func scan(
+        roots _: [URL],
+        progress _: @escaping @Sendable (String) async -> Void
+    ) async throws -> [ProjectArtifactItem] {
+        defer {
+            lock.lock()
+            finished = true
+            lock.unlock()
+        }
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        return []
     }
 }
 
@@ -977,6 +1494,20 @@ private final class MockOperationLogStore: OperationLogging {
             entries[index].isUndone = true
         }
     }
+}
+
+private struct StubPersistenceFailure: Error {}
+
+private struct FailingWhitelistStore: PathWhitelisting {
+    func load() throws -> [URL] { [] }
+    func add(_: [URL]) throws { throw StubPersistenceFailure() }
+    func remove(_: URL) throws { throw StubPersistenceFailure() }
+}
+
+private struct FailingOperationLogStore: OperationLogging {
+    func load() throws -> [OperationEntry] { [] }
+    func append(_: OperationEntry) throws { throw StubPersistenceFailure() }
+    func markUndone(id _: UUID) throws { throw StubPersistenceFailure() }
 }
 
 private struct MockPurgeScanner: PurgeScanning {

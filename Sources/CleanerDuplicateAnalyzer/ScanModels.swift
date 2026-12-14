@@ -3,16 +3,18 @@ import Foundation
 struct ScanConfig {
     let rootURL: URL
     let includeHiddenFiles: Bool
-    let minFileSizeBytes: Int
+    /// Smaller files still count toward totals and folder sizes, but are not kept in memory
+    /// for duplicate detection or the large-file list.
+    let minIndexedFileSizeBytes: Int
     let maxLargeFiles: Int
     let maxLargeFolders: Int
     let excludedDirectoryNames: Set<String>
 
-    static func `default`(rootURL: URL) -> ScanConfig {
+    static func `default`(rootURL: URL, minIndexedFileSizeBytes: Int = 64 * 1024) -> ScanConfig {
         ScanConfig(
             rootURL: rootURL,
             includeHiddenFiles: false,
-            minFileSizeBytes: 1,
+            minIndexedFileSizeBytes: minIndexedFileSizeBytes,
             maxLargeFiles: 200,
             maxLargeFolders: 30,
             excludedDirectoryNames: [
@@ -51,6 +53,54 @@ struct DuplicateGroup: Identifiable, Hashable {
     var fileSize: Int { files.first?.size ?? 0 }
     var duplicateCount: Int { max(files.count - 1, 0) }
     var reclaimableBytes: Int { duplicateCount * fileSize }
+}
+
+/// Picks which copy in a duplicate group is most likely the original, so that copy is the one kept.
+enum DuplicateKeeper {
+    private static let copyLikeDirectoryNames: Set<String> = [
+        "backup", "backups", "copies", "copy", "old", "archive", "archives", "downloads", ".trash"
+    ]
+    private static let copyLikeNamePattern = try? NSRegularExpression(
+        pattern: "([ _-](copy|backup)( \\d+)?|\\(\\d+\\))$",
+        options: [.caseInsensitive]
+    )
+
+    /// Order: paths that don't look like copies or backups, then oldest modification date,
+    /// then shallowest path, then alphabetical.
+    static func sortedKeeperFirst(_ files: [DuplicateFile]) -> [DuplicateFile] {
+        files
+            .map { (file: $0, copyLike: isCopyLike($0.url), depth: $0.url.pathComponents.count) }
+            .sorted { lhs, rhs in
+                if lhs.copyLike != rhs.copyLike {
+                    return !lhs.copyLike
+                }
+                switch (lhs.file.modifiedAt, rhs.file.modifiedAt) {
+                case let (lhsDate?, rhsDate?) where lhsDate != rhsDate:
+                    return lhsDate < rhsDate
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    break
+                }
+                if lhs.depth != rhs.depth {
+                    return lhs.depth < rhs.depth
+                }
+                return lhs.file.url.path < rhs.file.url.path
+            }
+            .map(\.file)
+    }
+
+    private static func isCopyLike(_ url: URL) -> Bool {
+        let directoryNames = url.deletingLastPathComponent().pathComponents.map { $0.lowercased() }
+        if directoryNames.contains(where: copyLikeDirectoryNames.contains) {
+            return true
+        }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let range = NSRange(stem.startIndex..., in: stem)
+        return copyLikeNamePattern?.firstMatch(in: stem, range: range) != nil
+    }
 }
 
 enum FileCategory: String {

@@ -134,7 +134,8 @@ struct ContentView: View {
 
     private var statusFooter: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if viewModel.isScanning || viewModel.isScanningJunk || viewModel.isScanningPurge {
+            if viewModel.isScanning || viewModel.isScanningJunk || viewModel.isScanningPurge
+                || viewModel.isPerformingFileOperation {
                 ProgressView()
                     .controlSize(.small)
             }
@@ -151,7 +152,7 @@ struct ContentView: View {
 
             HStack(spacing: 10) {
                 if viewModel.skippedFileCount > 0 {
-                    Text("Skipped \(viewModel.skippedFileCount) unreadable file(s).")
+                    Text("Skipped \(viewModel.skippedFileCount) unreadable item(s).")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
@@ -251,7 +252,7 @@ struct ContentView: View {
             .labelStyle(.iconOnly)
             .help("Move selected items to Trash")
             .buttonStyle(.borderedProminent)
-            .disabled(!viewModel.hasSelectionToTrash)
+            .disabled(!viewModel.hasSelectionToTrash || viewModel.isPerformingFileOperation)
         }
     }
 
@@ -540,9 +541,12 @@ struct ContentView: View {
                                     .background(Color.gray.opacity(0.15), in: Capsule())
                             } else {
                                 Button("Undo") {
-                                    viewModel.undoOperation(entry)
+                                    Task {
+                                        await viewModel.undoOperation(entry)
+                                    }
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(viewModel.isPerformingFileOperation)
                             }
                         }
 
@@ -693,10 +697,13 @@ struct ContentView: View {
                     viewModel.clearTrashPreview()
                 }
                 Button("Confirm") {
-                    viewModel.moveSelectedToTrash()
                     viewModel.clearTrashPreview()
+                    Task {
+                        await viewModel.moveSelectedToTrash()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isPerformingFileOperation)
             }
         }
         .padding(16)

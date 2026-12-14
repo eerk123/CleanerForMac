@@ -6,9 +6,35 @@ final class StorageAnalyzer: StorageAnalyzing {
     private static let quickHashByteCount = 4 * 1024
     private static let fullHashChunkByteCount = 64 * 1024
 
+    /// A folder is hidden from Large Folders when one child folder holds at least this share of
+    /// its bytes, because the child row already explains that size.
+    private static let dominantChildShare = 0.9
+
     private struct QuickHashKey: Hashable {
         let size: Int
         let quickHash: String
+    }
+
+    private struct FolderTally {
+        var bytes = 0
+        var files = 0
+
+        mutating func add(_ other: FolderTally) {
+            bytes += other.bytes
+            files += other.files
+        }
+    }
+
+    private struct EnumerationResult {
+        var indexedRecords: [FileRecord] = []
+        var fileCount = 0
+        var totalBytes = 0
+        var skippedCount = 0
+        var directUsageByDirectoryPath: [String: FolderTally] = [:]
+    }
+
+    private final class ErrorCounter {
+        var count = 0
     }
 
     private actor HashingProgressCounter {
@@ -31,18 +57,18 @@ final class StorageAnalyzer: StorageAnalyzing {
         progress: @escaping @Sendable (ScanProgressEvent) async -> Void
     ) async throws -> ScanSummary {
         do {
-            let records = try await enumerateFiles(config: config, progress: progress)
-            if records.isEmpty {
+            let enumeration = try await enumerateFiles(config: config, progress: progress)
+            if enumeration.fileCount == 0 {
                 throw ScanError.noReadableFiles
             }
 
-            let totalBytes = records.reduce(0) { $0 + $1.size }
+            let records = enumeration.indexedRecords
             let duplicateResult = try await buildDuplicateGroups(from: records, progress: progress)
 
             await progress(.buildingSummary)
             let largeFiles = buildLargeFiles(records: records, maxItems: config.maxLargeFiles)
             let largeFolders = buildLargeFolders(
-                records: records,
+                directUsageByDirectoryPath: enumeration.directUsageByDirectoryPath,
                 rootURL: config.rootURL,
                 maxItems: config.maxLargeFolders
             )
@@ -55,12 +81,12 @@ final class StorageAnalyzer: StorageAnalyzing {
             )
 
             return ScanSummary(
-                scannedFileCount: records.count,
-                totalBytes: totalBytes,
+                scannedFileCount: enumeration.fileCount,
+                totalBytes: enumeration.totalBytes,
                 duplicateGroups: duplicateResult.groups,
                 largeFiles: largeFiles,
                 largeFolders: largeFolders,
-                skippedFileCount: duplicateResult.skippedCount
+                skippedFileCount: enumeration.skippedCount + duplicateResult.skippedCount
             )
         } catch is CancellationError {
             throw ScanError.cancelled
@@ -70,7 +96,7 @@ final class StorageAnalyzer: StorageAnalyzing {
     private func enumerateFiles(
         config: ScanConfig,
         progress: @escaping @Sendable (ScanProgressEvent) async -> Void
-    ) async throws -> [FileRecord] {
+    ) async throws -> EnumerationResult {
         let keys: [URLResourceKey] = [
             .isDirectoryKey,
             .isRegularFileKey,
@@ -78,25 +104,32 @@ final class StorageAnalyzer: StorageAnalyzing {
             .fileSizeKey,
             .contentModificationDateKey
         ]
+        let keySet = Set(keys)
+        let minIndexedSize = max(1, config.minIndexedFileSizeBytes)
+        let enumerationErrors = ErrorCounter()
 
         guard let enumerator = fileManager.enumerator(
             at: config.rootURL,
             includingPropertiesForKeys: keys,
-            options: [.skipsPackageDescendants]
+            options: [.skipsPackageDescendants],
+            errorHandler: { _, _ in
+                enumerationErrors.count += 1
+                return true
+            }
         ) else {
             throw ScanError.permissionDenied(config.rootURL)
         }
 
-        var records: [FileRecord] = []
-        var scannedCount = 0
+        var result = EnumerationResult()
 
         while let item = enumerator.nextObject() as? URL {
             try Task.checkCancellation()
 
             let values: URLResourceValues
             do {
-                values = try item.resourceValues(forKeys: Set(keys))
+                values = try item.resourceValues(forKeys: keySet)
             } catch {
+                result.skippedCount += 1
                 continue
             }
 
@@ -107,29 +140,40 @@ final class StorageAnalyzer: StorageAnalyzing {
                 continue
             }
 
-            guard values.isRegularFile == true, values.isReadable == true else {
+            guard values.isRegularFile == true else {
                 continue
             }
 
-            guard let size = values.fileSize, size >= config.minFileSizeBytes else {
+            guard values.isReadable == true else {
+                result.skippedCount += 1
                 continue
             }
 
-            records.append(
-                FileRecord(
-                    url: item,
-                    size: size,
-                    modifiedAt: values.contentModificationDate
+            let size = values.fileSize ?? 0
+            result.fileCount += 1
+            result.totalBytes += size
+
+            let directoryPath = item.deletingLastPathComponent().standardizedFileURL.path
+            result.directUsageByDirectoryPath[directoryPath, default: FolderTally()]
+                .add(FolderTally(bytes: size, files: 1))
+
+            if size >= minIndexedSize {
+                result.indexedRecords.append(
+                    FileRecord(
+                        url: item,
+                        size: size,
+                        modifiedAt: values.contentModificationDate
+                    )
                 )
-            )
-            scannedCount += 1
+            }
 
-            if scannedCount % 500 == 0 {
-                await progress(.enumerating(scannedCount: scannedCount))
+            if result.fileCount % 500 == 0 {
+                await progress(.enumerating(scannedCount: result.fileCount))
             }
         }
 
-        return records
+        result.skippedCount += enumerationErrors.count
+        return result
     }
 
     private func shouldSkip(url: URL, values: URLResourceValues, config: ScanConfig) -> Bool {
@@ -238,7 +282,7 @@ final class StorageAnalyzer: StorageAnalyzing {
             .map { hash, files in
                 DuplicateGroup(
                     hash: hash,
-                    files: files.sorted { $0.url.path < $1.url.path }
+                    files: DuplicateKeeper.sortedKeeperFirst(files)
                 )
             }
             .sorted { $0.reclaimableBytes > $1.reclaimableBytes }
@@ -303,37 +347,49 @@ final class StorageAnalyzer: StorageAnalyzing {
     }
 
     private func buildLargeFolders(
-        records: [FileRecord],
+        directUsageByDirectoryPath: [String: FolderTally],
         rootURL: URL,
         maxItems: Int
     ) -> [FolderUsageItem] {
-        var totals: [URL: (bytes: Int, files: Int)] = [:]
         let rootPath = rootURL.standardizedFileURL.path
+        var totals: [String: FolderTally] = [:]
 
-        for record in records {
-            var current = record.url.deletingLastPathComponent().standardizedFileURL
-            while current.path.hasPrefix(rootPath) {
-                var value = totals[current, default: (0, 0)]
-                value.bytes += record.size
-                value.files += 1
-                totals[current] = value
-
-                if current == rootURL.standardizedFileURL {
-                    break
-                }
-                current.deleteLastPathComponent()
+        for (directoryPath, tally) in directUsageByDirectoryPath {
+            var current = directoryPath
+            while true {
+                totals[current, default: FolderTally()].add(tally)
+                if current == rootPath { break }
+                let parent = (current as NSString).deletingLastPathComponent
+                guard parent != current, parent.hasPrefix(rootPath) else { break }
+                current = parent
             }
         }
 
+        var largestChildBytes: [String: Int] = [:]
+        for (path, tally) in totals where path != rootPath {
+            let parent = (path as NSString).deletingLastPathComponent
+            largestChildBytes[parent] = max(largestChildBytes[parent] ?? 0, tally.bytes)
+        }
+
         return totals
-            .map { url, value in
+            .filter { path, tally in
+                guard path != rootPath else { return false }
+                let largestChild = Double(largestChildBytes[path] ?? 0)
+                return largestChild < Double(tally.bytes) * Self.dominantChildShare
+            }
+            .map { path, tally in
                 FolderUsageItem(
-                    url: url,
-                    totalBytes: value.bytes,
-                    fileCount: value.files
+                    url: URL(fileURLWithPath: path, isDirectory: true),
+                    totalBytes: tally.bytes,
+                    fileCount: tally.files
                 )
             }
-            .sorted { $0.totalBytes > $1.totalBytes }
+            .sorted { lhs, rhs in
+                if lhs.totalBytes == rhs.totalBytes {
+                    return lhs.url.path < rhs.url.path
+                }
+                return lhs.totalBytes > rhs.totalBytes
+            }
             .prefix(maxItems)
             .map { $0 }
     }

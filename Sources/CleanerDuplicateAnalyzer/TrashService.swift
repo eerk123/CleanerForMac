@@ -1,17 +1,17 @@
 import Foundation
 
-struct TrashFailure {
+struct TrashFailure: Sendable {
     let url: URL
     let message: String
 }
 
-struct TrashResult {
+struct TrashResult: Sendable {
     let movedCount: Int
     let movedItems: [TrashedItem]
     let failures: [TrashFailure]
 }
 
-struct TrashedItem: Hashable {
+struct TrashedItem: Hashable, Sendable {
     let originalURL: URL
     let trashedURL: URL
 }
@@ -35,7 +35,8 @@ final class TrashService: Trashing {
             homeDirectory.appendingPathComponent("Library", isDirectory: true),
             homeDirectory.appendingPathComponent(".ssh", isDirectory: true),
             homeDirectory.appendingPathComponent(".config", isDirectory: true),
-            homeDirectory.appendingPathComponent(".gnupg", isDirectory: true)
+            homeDirectory.appendingPathComponent(".gnupg", isDirectory: true),
+            homeDirectory.appendingPathComponent(".Trash", isDirectory: true)
         ]
 
         let systemURLs = systemPaths.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
@@ -60,9 +61,18 @@ final class TrashService: Trashing {
 
         let uniqueURLs = Array(Set(urls.map(\.standardizedFileURL)))
 
+        let whitelistedURLs: [URL]
+        do {
+            whitelistedURLs = try whitelist.load()
+        } catch {
+            let message = TrashError.whitelistUnavailable(underlying: error).errorDescription ?? "Unknown error"
+            let failures = uniqueURLs.map { TrashFailure(url: $0, message: message) }
+            return TrashResult(movedCount: 0, movedItems: [], failures: failures)
+        }
+
         for url in uniqueURLs {
             do {
-                try validateCanTrash(url: url)
+                try validateCanTrash(url: url, whitelistedURLs: whitelistedURLs)
                 var resultingURL: NSURL?
                 try fileManager.trashItem(at: url, resultingItemURL: &resultingURL)
                 guard let trashedURL = resultingURL as URL? else {
@@ -123,11 +133,15 @@ final class TrashService: Trashing {
         return (restoredCount, failures)
     }
 
-    private func validateCanTrash(url: URL) throws {
+    private func validateCanTrash(url: URL, whitelistedURLs: [URL]) throws {
         let standardizedURL = url.standardizedFileURL
         let resolvedURL = standardizedURL.resolvingSymlinksInPath().standardizedFileURL
 
-        if whitelist.contains(standardizedURL) || whitelist.contains(resolvedURL) {
+        let isWhitelisted = whitelistedURLs.contains { protectedURL in
+            PathPrefix.isSameOrDescendant(standardizedURL, of: protectedURL)
+                || PathPrefix.isSameOrDescendant(resolvedURL, of: protectedURL)
+        }
+        if isWhitelisted {
             throw TrashError.whitelistedPath(url)
         }
 
@@ -165,7 +179,7 @@ final class TrashService: Trashing {
 #if DEBUG
 extension TrashService {
     func _validateCanTrashForTesting(url: URL) throws {
-        try validateCanTrash(url: url)
+        try validateCanTrash(url: url, whitelistedURLs: try whitelist.load())
     }
 }
 #endif

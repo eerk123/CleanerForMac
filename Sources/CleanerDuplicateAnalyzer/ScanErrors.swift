@@ -20,9 +20,24 @@ enum ScanError: LocalizedError {
     }
 }
 
+enum PersistenceError: LocalizedError {
+    case readFailed(URL, underlying: Error)
+    case writeFailed(URL, underlying: Error)
+
+    var errorDescription: String? {
+        switch self {
+        case let .readFailed(url, underlying):
+            return "Could not read \(url.lastPathComponent): \(underlying.localizedDescription)"
+        case let .writeFailed(url, underlying):
+            return "Could not save \(url.lastPathComponent): \(underlying.localizedDescription)"
+        }
+    }
+}
+
 enum TrashError: LocalizedError {
     case protectedPath(URL)
     case whitelistedPath(URL)
+    case whitelistUnavailable(underlying: Error)
 
     var errorDescription: String? {
         switch self {
@@ -30,6 +45,8 @@ enum TrashError: LocalizedError {
             return "Protected path cannot be moved to Trash: \(url.path)"
         case let .whitelistedPath(url):
             return "Whitelisted path cannot be moved to Trash: \(url.path)"
+        case let .whitelistUnavailable(underlying):
+            return "Protected paths list is unreadable, so nothing was moved: \(underlying.localizedDescription)"
         }
     }
 }

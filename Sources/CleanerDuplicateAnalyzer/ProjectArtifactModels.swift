@@ -13,6 +13,42 @@ enum ProjectArtifactKind: String, CaseIterable {
     case pycache = "__pycache__"
 
     var matchDirectoryName: String { rawValue }
+
+    /// Generic names like `build` or `dist` are also used for real work folders, so a match only
+    /// counts when the surrounding files prove it is a generated artifact. A marker starting with
+    /// `*` matches by suffix (e.g. `*.xcodeproj`).
+    var evidence: ProjectArtifactEvidence {
+        switch self {
+        case .nodeModules:
+            return .parentContainsAny(["package.json"])
+        case .buildDir:
+            return .parentContainsAny([
+                "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+                "pubspec.yaml", "package.json", "CMakeLists.txt", "setup.py", "pyproject.toml",
+                "*.xcodeproj", "*.xcworkspace"
+            ])
+        case .targetDir:
+            return .parentContainsAny(["Cargo.toml", "pom.xml", "build.sbt"])
+        case .swiftBuild:
+            return .parentContainsAny(["Package.swift"])
+        case .dist:
+            return .parentContainsAny(["package.json", "setup.py", "pyproject.toml"])
+        case .dartTool:
+            return .parentContainsAny(["pubspec.yaml"])
+        case .pods:
+            return .parentContainsAny(["Podfile", "Podfile.lock"])
+        case .venv, .dotVenv:
+            return .selfContainsAny(["pyvenv.cfg"])
+        case .pycache:
+            return .nameOnly
+        }
+    }
+}
+
+enum ProjectArtifactEvidence {
+    case parentContainsAny([String])
+    case selfContainsAny([String])
+    case nameOnly
 }
 
 struct ProjectArtifactItem: Identifiable, Hashable {
@@ -42,7 +78,7 @@ enum ProjectArtifactScanDefaults {
         ]
 
         let fileManager = FileManager.default
-        return relativePaths.compactMap { relativePath in
+        let existing = relativePaths.compactMap { relativePath -> URL? in
             let candidate = homeDirectory
                 .appendingPathComponent(relativePath, isDirectory: true)
                 .standardizedFileURL
@@ -53,6 +89,15 @@ enum ProjectArtifactScanDefaults {
                 return nil
             }
             return candidate
+        }
+        // `Development/workspace` lives inside `Development`. Scanning both finds the same
+        // artifact twice and crashes the result lookup.
+        return existing.filter { candidate in
+            let candidatePath = candidate.standardizedFileURL.path
+            return !existing.contains { other in
+                let otherPath = other.standardizedFileURL.path
+                return otherPath != candidatePath && PathPrefix.isSameOrDescendant(candidate, of: other)
+            }
         }
     }
 }

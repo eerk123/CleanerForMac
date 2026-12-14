@@ -1,10 +1,18 @@
 import Foundation
 
 protocol PathWhitelisting {
-    func load() -> [URL]
-    func add(_ urls: [URL])
-    func remove(_ url: URL)
-    func contains(_ url: URL) -> Bool
+    func load() throws -> [URL]
+    func add(_ urls: [URL]) throws
+    func remove(_ url: URL) throws
+}
+
+enum PathPrefix {
+    static func isSameOrDescendant(_ url: URL, of ancestor: URL) -> Bool {
+        let pathComponents = url.standardizedFileURL.pathComponents
+        let prefix = ancestor.standardizedFileURL.pathComponents
+        guard prefix.count <= pathComponents.count else { return false }
+        return zip(pathComponents, prefix).allSatisfy(==)
+    }
 }
 
 struct WhitelistStore: PathWhitelisting {
@@ -18,40 +26,38 @@ struct WhitelistStore: PathWhitelisting {
         self.fileManager = fileManager
     }
 
-    func load() -> [URL] {
+    /// Throws instead of returning an empty list when the file exists but is unreadable,
+    /// so callers can never mistake a corrupted whitelist for "nothing is protected".
+    func load() throws -> [URL] {
+        guard fileManager.fileExists(atPath: fileURL.path) else { return [] }
         do {
-            guard fileManager.fileExists(atPath: fileURL.path) else { return [] }
             let data = try Data(contentsOf: fileURL)
             let paths = try decoder.decode([String].self, from: data)
             return paths.map { URL(fileURLWithPath: $0).standardizedFileURL }
         } catch {
-            return []
+            throw PersistenceError.readFailed(fileURL, underlying: error)
         }
     }
 
-    func add(_ urls: [URL]) {
-        var uniquePaths = Set(load().map(\.path))
+    func add(_ urls: [URL]) throws {
+        var uniquePaths = Set(try load().map(\.path))
         for url in urls {
             uniquePaths.insert(url.standardizedFileURL.path)
         }
-        write(Array(uniquePaths).sorted())
+        try write(Array(uniquePaths).sorted())
     }
 
-    func remove(_ url: URL) {
+    func remove(_ url: URL) throws {
         let removedPath = url.standardizedFileURL.path
-        let filtered = load().map(\.path).filter { $0 != removedPath }
-        write(Array(Set(filtered)).sorted())
+        let filtered = try load().map(\.path).filter { $0 != removedPath }
+        try write(Array(Set(filtered)).sorted())
     }
 
-    func contains(_ url: URL) -> Bool {
-        let targetComponents = url.standardizedFileURL.pathComponents
-        return load().contains { protectedURL in
-            let protectedComponents = protectedURL.standardizedFileURL.pathComponents
-            return hasPrefixPathComponents(targetComponents, prefix: protectedComponents)
-        }
+    func contains(_ url: URL) throws -> Bool {
+        try load().contains { PathPrefix.isSameOrDescendant(url, of: $0) }
     }
 
-    private func write(_ paths: [String]) {
+    private func write(_ paths: [String]) throws {
         do {
             try fileManager.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
@@ -60,13 +66,8 @@ struct WhitelistStore: PathWhitelisting {
             let data = try encoder.encode(paths)
             try data.write(to: fileURL, options: .atomic)
         } catch {
-            // Swallow I/O errors; whitelist persistence must not crash the app.
+            throw PersistenceError.writeFailed(fileURL, underlying: error)
         }
-    }
-
-    private func hasPrefixPathComponents(_ pathComponents: [String], prefix: [String]) -> Bool {
-        guard prefix.count <= pathComponents.count else { return false }
-        return zip(pathComponents, prefix).allSatisfy(==)
     }
 
     private static func defaultFileURL() -> URL {

@@ -79,7 +79,9 @@ final class ProjectArtifactScanner: PurgeScanning {
                     continue
                 }
 
-                guard let kind = artifactKindsByDirectoryName[directoryName] else { continue }
+                guard let kind = artifactKindsByDirectoryName[directoryName],
+                      hasArtifactEvidence(kind: kind, at: item)
+                else { continue }
 
                 await progress("Measuring \(item.deletingLastPathComponent().lastPathComponent)/\(directoryName)")
 
@@ -105,7 +107,40 @@ final class ProjectArtifactScanner: PurgeScanning {
         }
 
         try Task.checkCancellation()
-        return items.sorted { $0.sizeBytes > $1.sizeBytes }
+        return uniqueByStandardizedPath(items.sorted { $0.sizeBytes > $1.sizeBytes })
+    }
+
+    /// Overlapping roots (or two paths that standardize to one folder) must not yield two rows
+    /// with the same id. The larger measurement is kept because the input is already size-sorted.
+    private func uniqueByStandardizedPath(_ items: [ProjectArtifactItem]) -> [ProjectArtifactItem] {
+        var seen = Set<String>()
+        var unique: [ProjectArtifactItem] = []
+        for item in items {
+            if seen.insert(item.url.standardizedFileURL.path).inserted {
+                unique.append(item)
+            }
+        }
+        return unique
+    }
+
+    private func hasArtifactEvidence(kind: ProjectArtifactKind, at url: URL) -> Bool {
+        switch kind.evidence {
+        case .nameOnly:
+            return true
+        case let .parentContainsAny(markers):
+            return directory(url.deletingLastPathComponent(), containsAnyOf: markers)
+        case let .selfContainsAny(markers):
+            return directory(url, containsAnyOf: markers)
+        }
+    }
+
+    private func directory(_ url: URL, containsAnyOf markers: [String]) -> Bool {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: url.path) else { return false }
+        return names.contains { name in
+            markers.contains { marker in
+                marker.hasPrefix("*") ? name.hasSuffix(String(marker.dropFirst())) : name == marker
+            }
+        }
     }
 
     private func isRecent(modifiedAt: Date?) -> Bool {

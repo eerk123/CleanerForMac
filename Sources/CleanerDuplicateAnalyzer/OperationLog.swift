@@ -22,9 +22,9 @@ struct OperationEntry: Codable, Identifiable, Hashable {
 }
 
 protocol OperationLogging {
-    func load() -> [OperationEntry]
-    func append(_ entry: OperationEntry)
-    func markUndone(id: UUID)
+    func load() throws -> [OperationEntry]
+    func append(_ entry: OperationEntry) throws
+    func markUndone(id: UUID) throws
 }
 
 final class OperationLogStore: OperationLogging {
@@ -42,30 +42,32 @@ final class OperationLogStore: OperationLogging {
         decoder.dateDecodingStrategy = .iso8601
     }
 
-    func load() -> [OperationEntry] {
+    /// Throws when the file exists but is unreadable, so a corrupted log is never overwritten
+    /// by `append` with a fresh list that silently drops the existing history.
+    func load() throws -> [OperationEntry] {
+        guard fileManager.fileExists(atPath: fileURL.path) else { return [] }
         do {
-            guard fileManager.fileExists(atPath: fileURL.path) else { return [] }
             let data = try Data(contentsOf: fileURL)
             return try decoder.decode([OperationEntry].self, from: data)
         } catch {
-            return []
+            throw PersistenceError.readFailed(fileURL, underlying: error)
         }
     }
 
-    func append(_ entry: OperationEntry) {
-        var entries = load()
+    func append(_ entry: OperationEntry) throws {
+        var entries = try load()
         entries.append(entry)
-        write(entries)
+        try write(entries)
     }
 
-    func markUndone(id: UUID) {
-        var entries = load()
+    func markUndone(id: UUID) throws {
+        var entries = try load()
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[index].isUndone = true
-        write(entries)
+        try write(entries)
     }
 
-    private func write(_ entries: [OperationEntry]) {
+    private func write(_ entries: [OperationEntry]) throws {
         do {
             try fileManager.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
@@ -74,7 +76,7 @@ final class OperationLogStore: OperationLogging {
             let data = try encoder.encode(entries)
             try data.write(to: fileURL, options: .atomic)
         } catch {
-            // Swallow I/O errors; operation logging must not crash the app.
+            throw PersistenceError.writeFailed(fileURL, underlying: error)
         }
     }
 
