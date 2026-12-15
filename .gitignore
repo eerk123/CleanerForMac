@@ -9,3 +9,6 @@ Package.resolved
 # Xcode
 *.xcodeproj/
 DerivedData/
+
+# Packaged app / DMG
+dist/

@@ -33,6 +33,7 @@ Notes:
     - Quick grouping by file size + SHA256 of the first 4 KB.
     - Full-file SHA256 hashing for remaining candidates.
   - Full hashing runs in parallel (up to active CPU core count).
+  - The Duplicates tab uses a native AppKit outline view (group/file tree) for smoother scrolling on larger result sets.
   - The Duplicates list renders the top 200 groups (sorted by reclaimable size) at a time for responsiveness on very large scans.
   - Search supports case-insensitive matching by file name or full path.
   - Use `Show more` to load the next batch of duplicate groups.

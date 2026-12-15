@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>CleanerDuplicateAnalyzer</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.cleaner.duplicateanalyzer</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Cleaner Duplicate Analyzer</string>
+	<key>CFBundleDisplayName</key>
+	<string>Cleaner Duplicate Analyzer</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Cleaner Duplicate Analyzer scans folders you choose to find duplicate and large files.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Cleaner Duplicate Analyzer scans folders you choose to find duplicate and large files.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Cleaner Duplicate Analyzer scans folders you choose to find duplicate and large files.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Cleaner Duplicate Analyzer can scan removable volumes you choose.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Cleaner Duplicate Analyzer can scan network volumes you choose.</string>
+</dict>
+</plist>

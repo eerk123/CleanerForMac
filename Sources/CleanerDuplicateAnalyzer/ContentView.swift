@@ -265,46 +265,31 @@ struct ContentView: View {
 
     private var duplicateTab: some View {
         VStack(alignment: .leading, spacing: 8) {
-            List {
-                if viewModel.duplicateGroups.isEmpty {
-                    Text("No duplicate groups yet.")
-                        .foregroundStyle(.secondary)
-                } else if viewModel.filteredDuplicateGroupCount == 0 {
-                    Text("No matching duplicate groups.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(viewModel.filteredDuplicateGroups) { group in
-                        Section {
-                            ForEach(group.files) { file in
-                                DuplicateFileRow(
-                                    file: file,
-                                    isSelected: viewModel.selectedDuplicateFileIDs.contains(file.id),
-                                    isRecent: viewModel.isRecent(file.modifiedAt),
-                                    formattedSize: formatBytes(file.size),
-                                    onToggle: {
-                                        viewModel.toggleDuplicateSelection(file)
-                                    },
-                                    onReveal: {
-                                        viewModel.revealInFinder(file.url)
-                                    },
-                                    onQuickLook: {
-                                        viewModel.quickLook(file.url)
-                                    }
-                                )
-                                .padding(.vertical, 2)
-                            }
-                        } header: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(group.files.count) files, each \(formatBytes(group.fileSize))")
-                                Text("Can reclaim \(formatBytes(group.reclaimableBytes))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+            if viewModel.duplicateGroups.isEmpty {
+                Text("No duplicate groups yet.")
+                    .foregroundStyle(.secondary)
+            } else if viewModel.filteredDuplicateGroupCount == 0 {
+                Text("No matching duplicate groups.")
+                    .foregroundStyle(.secondary)
+            } else {
+                DuplicateOutlineView(
+                    groups: viewModel.filteredDuplicateGroups,
+                    selectedIDs: viewModel.selectedDuplicateFileIDs,
+                    isRecent: { date in
+                        viewModel.isRecent(date)
+                    },
+                    onToggle: { file in
+                        viewModel.toggleDuplicateSelection(file)
+                    },
+                    onReveal: { url in
+                        viewModel.revealInFinder(url)
+                    },
+                    onQuickLook: { url in
+                        viewModel.quickLook(url)
                     }
-                }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .listStyle(.inset)
 
             if viewModel.hasMoreDuplicateGroups {
                 Button("Show more") {
